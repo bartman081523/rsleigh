@@ -349,3 +349,24 @@ not provide their native-container contracts. For instruction-level raw
 analysis, use the [Rust decoder API](../README.md#embed-in-rust) with explicit
 architecture/context, or another verified decoder. Raw `--xrefs` is ARM32-only;
 consult the [architecture matrix](architectures.md) before interpreting it.
+
+## UEFI firmware analysis
+
+`rsleigh` also integrates pure-Rust UEFI firmware analysis (`_FVH` volumes,
+FFS2/FFS3 files, LZMA-Custom / LZMAF86 + x86 BCJ / AMD ZLIB `ce3233f5`
+decompression, embedded `_FVH` probes, AMD `$PSP`/`$PL2` directories, Phoenix
+LZHUF/Option-ROMs, AMI `NVAR`/`StdDefaults`, HII IFR + String packages, and
+native PE32/PE32+/TE module decompilation):
+
+```bash
+rsleigh ./firmware.rom --uefi-inspect --json
+rsleigh ./firmware.rom --uefi-nvram --diff-with ./newer.rom --json
+rsleigh ./firmware.rom --uefi-hii --match XHCI --json
+rsleigh ./firmware.rom --uefi-extract ./extracted --phase PEI --match Fch --json
+rsleigh ./firmware.rom --uefi-decompile ./decompiled --phase DXE --limit 50 --no-decompile --json
+```
+
+Schemas emitted: `rsleigh.uefi-inspect/v1`, `rsleigh.uefi-nvram/v1`,
+`rsleigh.uefi-hii/v1`, `rsleigh.uefi-extract/v1`, and
+`rsleigh.uefi-decompile/v1`. Supported flags across UEFI modes include `--json`,
+`--diff-with`, `--match`, `--phase`, `--limit`, and `--no-decompile`.

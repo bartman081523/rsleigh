@@ -3557,7 +3557,7 @@ fn decode_func_with_diagnostics(
     decode_func_with_operation_stage(fa, symbols, segs, data, dec, diagnostics, false)
 }
 
-fn decode_func_raw_with_diagnostics(
+pub(crate) fn decode_func_raw_with_diagnostics(
     fa: u64,
     symbols: &[(u64, String)],
     segs: &[(u64, u64, u64)],
@@ -8749,7 +8749,7 @@ fn run_wasm(data: &[u8], args: &[String], all_mode: bool) {
     }
 }
 
-fn parse_binary(
+pub(crate) fn parse_binary(
     obj: &goblin::Object,
     _data: &[u8],
 ) -> Option<(
@@ -9059,7 +9059,7 @@ fn parse_binary(
 
 /// Discover functions in a stripped PE by recursive descent from entry point.
 /// Follows direct CALL targets to find function boundaries.
-fn discover_pe_functions(
+pub(crate) fn discover_pe_functions(
     entry: u64,
     segs: &[(u64, u64, u64)],
     data: &[u8],

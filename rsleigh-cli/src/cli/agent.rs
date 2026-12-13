@@ -526,6 +526,7 @@ mod investigation;
 mod lookup;
 mod mcp;
 mod slice;
+mod uefi;
 
 use contracts::AgentError;
 
@@ -867,6 +868,11 @@ fn run_operation(
         }),
         "investigate" => investigation::create(&args[1], binary()?, args),
         "investigation" => investigation::run(data.map(|d| (args[1].as_str(), d)), args),
+        "uefi-inspect" => uefi::inspect(&args[1], binary()?, args),
+        "uefi-nvram" => uefi::nvram(&args[1], binary()?, args),
+        "uefi-hii" => uefi::hii(&args[1], binary()?, args),
+        "uefi-extract" => uefi::extract(&args[1], binary()?, args),
+        "uefi-decompile" => uefi::decompile(&args[1], binary()?, args),
         other => Err(AgentError::new(
             "command_failed",
             format!("operation {other} has no handler"),
