@@ -519,6 +519,7 @@ mod cache;
 mod capabilities;
 mod card;
 mod compare;
+mod containers;
 mod contracts;
 mod evidence;
 mod index;
@@ -779,6 +780,38 @@ fn status_exit(status: &str) -> u8 {
         _ => 1,
     }
 }
+/// Whether the image carries any executable code at all.
+///
+/// Function discovery is driven by executable sections, so an image with none of them
+/// yields zero functions. That is a legitimate answer for a data container but it must
+/// not be reported as a successful analysis: the caller cannot otherwise tell "no
+/// functions found" from "this file is not code".
+fn has_executable_code(obj: &goblin::Object) -> bool {
+    match obj {
+        goblin::Object::Elf(elf) => {
+            let executable_section = elf
+                .section_headers
+                .iter()
+                .any(|sh| sh.sh_flags & 0x4 != 0 && sh.sh_size > 0);
+            let executable_segment = elf.program_headers.iter().any(|ph| {
+                ph.p_type == goblin::elf::program_header::PT_LOAD
+                    && ph.p_flags & 0x1 != 0
+                    && ph.p_filesz > 0
+            });
+            executable_section || executable_segment
+        }
+        goblin::Object::PE(pe) => pe.sections.iter().any(|s| {
+            s.characteristics & 0x2000_0000 != 0 && s.size_of_raw_data > 0
+        }),
+        goblin::Object::Mach(goblin::mach::Mach::Binary(macho)) => macho
+            .segments
+            .iter()
+            .find(|seg| seg.name().is_ok_and(|n| n == "__TEXT"))
+            .map(|seg| seg.filesize > 0)
+            .unwrap_or(false),
+        _ => true,
+    }
+}
 
 fn file_identity(binary_path: &str, data: &[u8], analysis: &AgentAnalysis) -> Value {
     json!({
@@ -795,7 +828,38 @@ fn run_agent_brief(binary_path: &str, data: &[u8], args: &[String]) -> Result<u8
         AGENT_BRIEF_DEFAULT_FUNCTIONS,
         AGENT_BRIEF_MAX_FUNCTIONS,
     );
+
+    // Sniff for a container before analysis. A container is not a failed analysis: it is
+    // a different kind of target, and the caller needs to be told which one.
+    let parsed = parse_object_lenient(data).ok();
+    let executable = parsed
+        .as_ref()
+        .map(|obj| has_executable_code(obj))
+        .unwrap_or(false);
+    let container = containers::sniff(binary_path, data, Some(executable));
+
+    // A zip bundle is not a binary image at all, so analysis would only report a format
+    // error. Report the inventory and let the caller unpack a member.
+    if container.kind == containers::ContainerKind::ZipBundle {
+        emit(&json!({
+            "schema":"rsleigh.agent-brief/v1", "status":"no_executable_code",
+            "tool_version":env!("CARGO_PKG_VERSION"),
+            "file":{"path":binary_path,"stage":"file","confidence":"proved",
+                     "size":data.len(),"format":"zip","arch":null,
+                     "hashes":{"md5":compute_md5(data),"sha256":compute_sha256(data)}},
+            "executable_code":false, "container":container.to_json(),
+            "functions":[], "findings":[], "warnings":[], "trust":agent_trust_json(),
+            "next":[],
+            "limits":{"functions_returned":0,"functions_total":0,
+                      "functions_cap":AGENT_BRIEF_MAX_FUNCTIONS,"findings_returned":0,
+                      "findings_total":0,"findings_cap":AGENT_BRIEF_MAX_FINDINGS,
+                      "strings_per_function":5,"pseudocode_bytes":0}
+        }));
+        return Ok(status_exit("no_executable_code"));
+    }
+
     let analysis = build_agent_analysis(binary_path, data, limit, AGENT_BRIEF_MAX_FINDINGS)?;
+
     let next = analysis
         .functions
         .first()
@@ -817,10 +881,16 @@ fn run_agent_brief(binary_path: &str, data: &[u8], args: &[String]) -> Result<u8
             .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let status = analysis_status(&analysis);
+    let status = if executable {
+        analysis_status(&analysis)
+    } else {
+        "no_executable_code"
+    };
     emit(&json!({
         "schema":"rsleigh.agent-brief/v1", "status":status,
         "tool_version":env!("CARGO_PKG_VERSION"), "file":file_identity(binary_path,data,&analysis),
+        "executable_code":executable,
+        "container":container.to_json(),
         "functions":analysis.functions.iter().map(agent_function_json).collect::<Vec<_>>(),
         "findings":analysis.findings, "warnings":agent_arch_warnings(analysis.arch),
         "trust":agent_trust_json(), "next":next,

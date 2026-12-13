@@ -78,6 +78,10 @@ fn frontends() -> Value {
         {"id":"pe","agent_operations":native},
         {"id":"elf","agent_operations":native},
         {"id":"mach-o","agent_operations":native},
+        {"id":"apk-bundle","agent_operations":["agent-brief"],
+         "reason":"APK/APKM/APKS/XAPK zip bundles are inventoried by agent-brief; unpack a member and analyse that"},
+        {"id":"superpack","agent_operations":["agent-brief"],
+         "reason":"Facebook Superpack archives are ELF-shaped data containers with no executable segment; agent-brief lists their packed members and points at libsuperpack.so"},
         {"id":"raw","agent_operations":[],
          "reason":"raw images need analyst-supplied --raw ARCH and base; agent contracts require a parsed container"},
         {"id":"wasm","agent_operations":[],
@@ -96,7 +100,7 @@ pub(super) fn tool_json() -> Value {
 pub(super) fn catalog() -> Value {
     json!({
         "schema":SCHEMA, "status":"ok", "tool":tool_json(),
-        "exit_codes":{"0":"complete","2":"partial evidence","1":"failed"},
+        "exit_codes":{"0":"complete","2":"partial evidence","1":"failed","1 (no_executable_code)":"the target is a container or data image, not code; unpack it before analysis"},
         "operations":contracts::OPERATIONS.iter().map(contracts::operation_json).collect::<Vec<_>>(),
         "frontends":frontends(),
         "architectures":ARCHITECTURES.iter().map(|a| architecture_json(*a)).collect::<Vec<_>>(),
