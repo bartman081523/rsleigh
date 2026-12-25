@@ -137,6 +137,8 @@ For raw firmware, keep the architecture and base explicit on every command:
 ```bash
 rsleigh firmware.bin --raw arm32 --base 0x08000000
 rsleigh firmware.bin --raw arm32 --base 0x08000000 0x08001235
+rsleigh firmware.bin --container-inspect --json
+rsleigh firmware.bin --raw arm32 --layout layout.json --summary
 ```
 
 Do not guess the raw architecture, mode, or image base. The example odd ARM32
@@ -144,6 +146,13 @@ address selects Thumb mode. Raw function output is pseudocode; `--disasm` does
 not currently change that renderer. Raw/WASM do not implement native cards,
 briefs, indexes, or P-code/SSA JSON. Use a verified decoder/API for raw
 instruction evidence.
+
+Segmented raw mode accepts a `raw-segments/v1` layout file (`--layout` or
+`--segments-file`) or `--segment OFFSET:SIZE:BASE[:NAME]` specifications; each
+segment carries its own load address and segments with kind `toc`, `metadata`,
+or `nv` are skipped during code discovery. `--container-inspect` reports
+container format, entries, usable segments, and entry points without
+decompiling (`rsleigh.container-inspect/v1`).
 
 ## Required report format
 

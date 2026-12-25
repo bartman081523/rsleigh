@@ -36,6 +36,12 @@ pub struct HiiQuestion {
     pub width_bits: u8,
     pub options: Vec<HiiOption>,
     pub default_value: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,6 +103,20 @@ pub fn scan_hii_image(
                 global_strings.entry(id).or_insert(text);
             }
         }
+        let compact = parse_compact_hii_in_buffer(buf, src);
+        for (tokens, fs) in compact {
+            if !tokens.is_empty() {
+                string_table_count += 1;
+                let entry = string_maps_by_source
+                    .entry((*src).to_string())
+                    .or_default();
+                for (id, text) in tokens {
+                    entry.entry(id).or_insert_with(|| text.clone());
+                    global_strings.entry(id).or_insert(text);
+                }
+            }
+            raw_formsets.push(fs);
+        }
         let mut parsed = parse_form_packages_in_buffer(buf, src);
         raw_formsets.append(&mut parsed);
     }
@@ -135,6 +155,13 @@ pub fn scan_hii_image(
                 q.varstore_name = vs_names.get(&q.varstore_id).cloned();
                 for opt in &mut q.options {
                     opt.text = lookup(opt.text_id);
+                    if opt.text.is_none() && q.opcode == "CHECKBOX" {
+                        opt.text = Some(if opt.value != 0 {
+                            "Enabled".to_string()
+                        } else {
+                            "Disabled".to_string()
+                        });
+                    }
                 }
 
                 let matches = match needle.as_deref() {
@@ -325,10 +352,26 @@ pub fn parse_form_packages_in_buffer(buf: &[u8], source_path: &str) -> Vec<HiiFo
             if buf.get(pos + 4) == Some(&0x0E) {
                 let op0_len = (buf[pos + 5] & 0x7F) as usize;
                 if op0_len >= 24 && pos + 4 + op0_len <= pos + pkg_len {
-                    if let Some(fs) = decode_formset(&buf[pos + 4..pos + pkg_len], source_path, pos, pkg_len) {
-                        results.push(fs);
-                        pos += pkg_len;
-                        continue;
+                    // Compact AMI/Framework formsets use a 36-byte FORM_SET and
+                    // are decoded by parse_compact_hii_in_buffer; do not feed
+                    // them to the standard EfiFormSet decoder.
+                    let compact_candidate = op0_len >= 36
+                        && buf[pos + 4] == 0x0E
+                        && buf[pos + 4 + 18..pos + 4 + 20]
+                            .iter()
+                            .any(|&b| b != 0);
+                    if !compact_candidate {
+                        if let Some(fs) =
+                            decode_formset(&buf[pos + 4..pos + pkg_len], source_path, pos, pkg_len)
+                        {
+                            // Reject false-positive package headers that decode
+                            // to an empty formset with no forms at all.
+                            if !fs.forms.is_empty() {
+                                results.push(fs);
+                                pos += pkg_len;
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -458,6 +501,9 @@ fn decode_formset(
                         width_bits,
                         options: Vec::new(),
                         default_value: None,
+                        min: None,
+                        max: None,
+                        step: None,
                     });
                     pushed_scope = ScopeKind::Question(q_idx);
                 }
@@ -529,6 +575,427 @@ fn decode_formset(
         varstores,
         forms,
     })
+}
+
+/// Read one UTF-16LE NUL-terminated token at `pos`, stopping at `limit`.
+/// Returns `(next_offset, text)` when a terminator is found before `limit`.
+fn read_compact_token(buf: &[u8], pos: usize, limit: usize) -> Option<(usize, String)> {
+    let mut p = pos;
+    let mut units: Vec<u16> = Vec::new();
+    while p + 2 <= limit {
+        let u = u16::from_le_bytes([buf[p], buf[p + 1]]);
+        p += 2;
+        if u == 0 {
+            return Some((p, String::from_utf16_lossy(&units)));
+        }
+        if units.len() >= 2048
+            || u == 0xFFFE
+            || u == 0xFFFF
+            || (0xD800..=0xDFFF).contains(&u)
+            || (u < 0x20 && !matches!(u, 0x09 | 0x0A | 0x0D | 0x1B))
+            || u == 0x7F
+        {
+            return None;
+        }
+        units.push(u);
+    }
+    None
+}
+
+/// Locate a compact Framework HII UTF-16LE string table ending shortly before
+/// `before`. Tokens are NUL-separated; token id 1 starts at the first real
+/// string (the leading language code such as `eng` is skipped when present).
+fn find_compact_string_table(
+    buf: &[u8],
+    before: usize,
+) -> Option<(usize, usize, HashMap<u16, String>)> {
+    const MAX_TABLE_LOOKBACK: usize = 4 * 1024 * 1024;
+    const MAX_METADATA_GAP: usize = 4096;
+    const MAX_CONSECUTIVE_EMPTY: usize = 2;
+    let start_scan = before.saturating_sub(MAX_TABLE_LOOKBACK) & !1;
+    let mut best: Option<(usize, usize, usize, Vec<String>)> = None;
+    let mut p = start_scan;
+    while p + 2 <= before {
+        let at_boundary = p == start_scan
+            || (p >= 2 && buf[p - 2] == 0 && buf[p - 1] == 0);
+        if !at_boundary {
+            p += 2;
+            continue;
+        }
+        let mut q = p;
+        let mut tokens: Vec<String> = Vec::new();
+        let mut nonempty = 0usize;
+        let mut consecutive_empty = 0usize;
+        while let Some((next, text)) = read_compact_token(buf, q, before) {
+            if next <= q {
+                break;
+            }
+            if text.is_empty() {
+                consecutive_empty += 1;
+                if consecutive_empty > MAX_CONSECUTIVE_EMPTY {
+                    break;
+                }
+            } else {
+                consecutive_empty = 0;
+                nonempty += 1;
+            }
+            tokens.push(text);
+            q = next;
+            // A table never has megabytes of tokens; cap defensive scanning.
+            if tokens.len() > 200_000 {
+                break;
+            }
+        }
+        let run_end = q;
+        if nonempty >= 5
+            && run_end <= before
+            && before - run_end <= MAX_METADATA_GAP
+            && tokens.len() >= 5
+        {
+            let score = (nonempty, tokens.len(), p);
+            if best
+                .as_ref()
+                .map(|(bn, bt, _, _)| (nonempty, tokens.len()) > (*bn, *bt))
+                .unwrap_or(true)
+            {
+                best = Some((score.0, score.1, p, tokens.clone()));
+            }
+            p = run_end.max(p + 2);
+            continue;
+        }
+        p += 2;
+    }
+    let (_, _, start, mut tokens) = best?;
+    // The compact package stores a language code token (e.g. "eng") before
+    // StringId 1 (the language name). Drop it when it looks like one.
+    if let Some(first) = tokens.first() {
+        let looks_lang = (2..=16).contains(&first.len())
+            && first
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '_');
+        if looks_lang && tokens.get(1).is_some_and(|s| !s.is_empty()) {
+            tokens.remove(0);
+        }
+    }
+    let mut map: HashMap<u16, String> = HashMap::new();
+    let mut score_tokens = 0usize;
+    for (i, text) in tokens.into_iter().enumerate() {
+        score_tokens += text.len() * 2 + 2;
+        let id = (i + 1) as u16;
+        map.insert(id, text);
+    }
+    Some((start, start + score_tokens, map))
+}
+
+fn looks_like_compact_formset(buf: &[u8], pos: usize) -> bool {
+    if pos + 36 > buf.len() || buf[pos] != 0x0E || (buf[pos + 1] & 0x7F) != 36 {
+        return false;
+    }
+    let title = read_u16_le(buf, pos + 18).unwrap_or(0);
+    let help = read_u16_le(buf, pos + 20).unwrap_or(0);
+    let guid_nonzero = buf[pos + 2..pos + 18].iter().any(|&b| b != 0);
+    guid_nonzero && title > 0 && title <= 8192 && help <= 8192
+}
+
+/// Decode compact AMI Aptio IV / Framework HII IFR streams (ONE_OF len 9,
+/// CHECK_BOX len 12, NUMERIC len 20, ONE_OF_OPTION len 9) found in raw
+/// buffers or decompressed payloads. This encoding is not standard
+/// EFI_IFR; it embeds multiple FORM_SET fragments in one blob.
+pub fn parse_compact_hii_in_buffer(
+    buf: &[u8],
+    source_path: &str,
+) -> Vec<(HashMap<u16, String>, HiiFormset)> {
+    let mut results = Vec::new();
+    let max_len = buf.len().min(64 * 1024 * 1024);
+    let mut searched = 0usize;
+    while searched + 36 <= max_len {
+        // Find the next plausible compact FORM_SET start.
+        let rel = match buf[searched..max_len]
+            .windows(2)
+            .position(|w| w[0] == 0x0E && (w[1] & 0x7F) == 36)
+        {
+            Some(r) => r,
+            None => break,
+        };
+        let cand = searched + rel;
+        searched = cand + 2;
+        if !looks_like_compact_formset(buf, cand) {
+            continue;
+        }
+        let Some((_tbl_start, _tbl_end, strings)) = find_compact_string_table(buf, cand) else {
+            continue;
+        };
+        let (fs_opt, consumed_to) = decode_compact_stream(buf, cand, &strings, source_path);
+        let Some(mut fs) = fs_opt else {
+            continue;
+        };
+        fs.package_length = consumed_to.saturating_sub(cand);
+        results.push((strings, fs));
+        // The stream spans the remainder of the compact blob; avoid scanning
+        // the same blob again for nested fragment headers.
+        break;
+    }
+    results
+}
+
+fn decode_compact_stream(
+    buf: &[u8],
+    start: usize,
+    _strings: &HashMap<u16, String>,
+    source_path: &str,
+) -> (Option<HiiFormset>, usize) {
+    let mut formset_guid = String::new();
+    let mut formset_title_id = 0u16;
+    let mut vars_map: HashMap<u16, HiiVarstore> = HashMap::new();
+    let mut forms: Vec<HiiForm> = Vec::new();
+    let mut cur_form_id = 0u16;
+    let mut cur_varstore_id: u16 = 0;
+    let mut cur_question: Option<HiiQuestion> = None;
+    let mut seen: std::collections::HashSet<(u16, u16, u16)> = std::collections::HashSet::new();
+    let mut p = start;
+    let end = buf.len();
+    let mut max_pos = start;
+
+    while p + 2 <= end {
+        let op = buf[p];
+        let ln = (buf[p + 1] & 0x7F) as usize;
+        if ln < 2 || p + ln > end {
+            p += 1;
+            continue;
+        }
+        let b = &buf[p..p + ln];
+        match op {
+            0x0E if ln >= 24 => {
+                if formset_guid.is_empty() {
+                    formset_guid = format_guid_le(&b[2..18]).unwrap_or_default();
+                    formset_title_id = read_u16_le(b, 18).unwrap_or(0);
+                }
+            }
+            0x24 if ln >= 23 => {
+                let guid = format_guid_le(&b[2..18]).unwrap_or_default();
+                let varstore_id = read_u16_le(b, 18).unwrap_or(0);
+                let size = read_u16_le(b, 20).unwrap_or(0);
+                let name_bytes = &b[22..];
+                let name_end = name_bytes
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(name_bytes.len());
+                let name = String::from_utf8_lossy(&name_bytes[..name_end]).into_owned();
+                vars_map.entry(varstore_id).or_insert(HiiVarstore {
+                    varstore_id,
+                    guid,
+                    size,
+                    name,
+                });
+            }
+            0x25 if ln >= 4 => {
+                cur_varstore_id = read_u16_le(b, 2).unwrap_or(cur_varstore_id);
+            }
+            0x01 if ln >= 6 => {
+                // Flush the active question (Python parser flushes on FORM).
+                if let Some(q) = cur_question.take() {
+                    // push into form below
+                    let key = (q.var_offset, q.prompt_id, cur_form_id);
+                    if seen.insert(key) {
+                        if let Some(form) = forms.iter_mut().find(|f| f.form_id == cur_form_id) {
+                            form.questions.push(q);
+                        }
+                    }
+                }
+                cur_form_id = read_u16_le(b, 2).unwrap_or(0);
+                let cur_form_title_id = read_u16_le(b, 4).unwrap_or(0);
+                if !forms.iter().any(|f| f.form_id == cur_form_id) {
+                    forms.push(HiiForm {
+                        form_id: cur_form_id,
+                        title_id: cur_form_title_id,
+                        title: None,
+                        questions: Vec::new(),
+                    });
+                }
+            }
+            0x05 if ln == 9 => {
+                if let Some(q) = cur_question.take() {
+                    let key = (q.var_offset, q.prompt_id, cur_form_id);
+                    if seen.insert(key) {
+                        if let Some(form) = forms.iter_mut().find(|f| f.form_id == cur_form_id) {
+                            form.questions.push(q);
+                        }
+                    }
+                }
+                let var_offset = read_u16_le(b, 2).unwrap_or(0);
+                let width = b[4];
+                let prompt_id = read_u16_le(b, 5).unwrap_or(0);
+                let help_id = read_u16_le(b, 7).unwrap_or(0);
+                cur_question = Some(HiiQuestion {
+                    opcode: "ONE_OF",
+                    question_id: 0,
+                    prompt_id,
+                    prompt: None,
+                    help_id,
+                    help: None,
+                    varstore_id: cur_varstore_id,
+                    varstore_name: None,
+                    var_offset,
+                    width_bits: width.saturating_mul(8),
+                    options: Vec::new(),
+                    default_value: None,
+                    min: None,
+                    max: None,
+                    step: None,
+                });
+            }
+            0x06 if ln == 12 => {
+                if let Some(q) = cur_question.take() {
+                    let key = (q.var_offset, q.prompt_id, cur_form_id);
+                    if seen.insert(key) {
+                        if let Some(form) = forms.iter_mut().find(|f| f.form_id == cur_form_id) {
+                            form.questions.push(q);
+                        }
+                    }
+                }
+                let var_offset = read_u16_le(b, 2).unwrap_or(0);
+                let width = b[4];
+                let prompt_id = read_u16_le(b, 5).unwrap_or(0);
+                let help_id = read_u16_le(b, 7).unwrap_or(0);
+                cur_question = Some(HiiQuestion {
+                    opcode: "CHECKBOX",
+                    question_id: 0,
+                    prompt_id,
+                    prompt: None,
+                    help_id,
+                    help: None,
+                    varstore_id: cur_varstore_id,
+                    varstore_name: None,
+                    var_offset,
+                    width_bits: width.saturating_mul(8),
+                    options: vec![
+                        HiiOption {
+                            value: 0,
+                            text_id: 0,
+                            text: None,
+                            flags: 0,
+                        },
+                        HiiOption {
+                            value: 1,
+                            text_id: 0,
+                            text: None,
+                            flags: 0,
+                        },
+                    ],
+                    default_value: None,
+                    min: None,
+                    max: None,
+                    step: None,
+                });
+            }
+            0x07 if ln == 20 => {
+                if let Some(q) = cur_question.take() {
+                    let key = (q.var_offset, q.prompt_id, cur_form_id);
+                    if seen.insert(key) {
+                        if let Some(form) = forms.iter_mut().find(|f| f.form_id == cur_form_id) {
+                            form.questions.push(q);
+                        }
+                    }
+                }
+                let var_offset = read_u16_le(b, 2).unwrap_or(0);
+                let width = b[4];
+                let prompt_id = read_u16_le(b, 5).unwrap_or(0);
+                let help_id = read_u16_le(b, 7).unwrap_or(0);
+                let minv = read_u16_le(b, 12).unwrap_or(0) as u64;
+                let maxv = read_u16_le(b, 14).unwrap_or(0) as u64;
+                let stepv = read_u16_le(b, 16).unwrap_or(0) as u64;
+                let defv = read_u16_le(b, 18).unwrap_or(0) as u64;
+                cur_question = Some(HiiQuestion {
+                    opcode: "NUMERIC",
+                    question_id: 0,
+                    prompt_id,
+                    prompt: None,
+                    help_id,
+                    help: None,
+                    varstore_id: cur_varstore_id,
+                    varstore_name: None,
+                    var_offset,
+                    width_bits: width.saturating_mul(8),
+                    options: Vec::new(),
+                    default_value: Some(defv),
+                    min: Some(minv),
+                    max: Some(maxv),
+                    step: Some(stepv),
+                });
+            }
+            0x09 if ln == 9 => {
+                if let Some(q) = cur_question.as_mut() {
+                    if q.opcode == "ONE_OF" {
+                        let text_id = read_u16_le(b, 2).unwrap_or(0);
+                        let value = read_u16_le(b, 4).unwrap_or(0) as u64;
+                        let flags = b[6];
+                        q.options.push(HiiOption {
+                            value,
+                            text_id,
+                            text: None,
+                            flags,
+                        });
+                    }
+                }
+            }
+            0x0F if ln >= 11 => {
+                if let Some(q) = cur_question.take() {
+                    let key = (q.var_offset, q.prompt_id, cur_form_id);
+                    if seen.insert(key) {
+                        if let Some(form) = forms.iter_mut().find(|f| f.form_id == cur_form_id) {
+                            form.questions.push(q);
+                        }
+                    }
+                }
+            }
+            0x10 | 0x18 | 0x29 | 0x02 | 0x03 | 0x0E | 0x24 | 0x26 | 0x25 => {
+                let flush = match cur_question.as_ref() {
+                    Some(q) if !q.options.is_empty() => true,
+                    Some(_) => op == 0x10 || op == 0x29,
+                    None => false,
+                };
+                if flush {
+                    if let Some(q) = cur_question.take() {
+                        let key = (q.var_offset, q.prompt_id, cur_form_id);
+                        if seen.insert(key) {
+                            if let Some(form) = forms.iter_mut().find(|f| f.form_id == cur_form_id) {
+                                form.questions.push(q);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        p += ln;
+        max_pos = p;
+    }
+    // Final flush into current form.
+    if let Some(q) = cur_question.take() {
+        let key = (q.var_offset, q.prompt_id, cur_form_id);
+        if seen.insert(key) {
+            if let Some(form) = forms.iter_mut().find(|f| f.form_id == cur_form_id) {
+                form.questions.push(q);
+            }
+        }
+    }
+    if formset_guid.is_empty() || forms.is_empty() {
+        return (None, max_pos);
+    }
+    let varstores: Vec<HiiVarstore> = vars_map.into_values().collect();
+    (
+        Some(HiiFormset {
+            source_path: source_path.to_string(),
+            offset: start,
+            package_length: max_pos.saturating_sub(start),
+            guid: formset_guid,
+            title_id: formset_title_id,
+            title: None,
+            varstores,
+            forms,
+        }),
+        max_pos,
+    )
 }
 
 #[cfg(test)]

@@ -8,12 +8,16 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
+pub mod autoport;
 pub mod decompile;
+pub mod fsp_gpio;
+pub mod gpio;
 pub mod hii;
 pub mod nvram;
 pub mod phoenix;
 
 pub const FV_SIGNATURE: &[u8; 4] = b"_FVH";
+pub const FFS1_GUID: &str = "7a9354d9-0468-444a-81ce-0bf617d890df";
 pub const FFS2_GUID: &str = "8c8ce578-8a3d-4f1c-9935-896185c32dd3";
 pub const FFS3_GUID: &str = "5473c07a-3dcb-4dca-bd6f-1e9689e7349a";
 pub const LZMA_CUSTOM_GUID: &str = "ee4e5898-3914-4259-9d6e-dc7bd79403cf";
@@ -433,8 +437,465 @@ pub fn decompress_section(kind: CompressionKind, payload: &[u8]) -> Result<Vec<u
             }
             Ok(out)
         }
+        CompressionKind::EfiStandard => {
+            // Legacy `EFI_SECTION_COMPRESSION` alg=1 is ambiguous: PI spec uses
+            // EFI Standard (pbit=4), but AMI Aptio IV encodes Tiano (pbit=5).
+            // Try Tiano first (the observed AMI variant), then EFI Standard.
+            decompress_efi_tiano(payload, true)
+                .or_else(|_| decompress_efi_tiano(payload, false))
+        }
+        CompressionKind::Tiano => {
+            decompress_efi_tiano(payload, true)
+                .or_else(|_| decompress_efi_tiano(payload, false))
+        }
         _ => Err(format!("no decoder implemented for {:?}", kind)),
     }
+}
+
+/// Decompress a legacy EFI/Tiano (`EFI_SECTION_COMPRESSION`, type 0x01) stream.
+///
+/// Layout: `u32 comp_size_le`, `u32 orig_size_le`, followed by `comp_size` bytes
+/// of bit-packed Huffman/LZ data. `tiano` selects `mPbit = 5` (Tiano, used by
+/// AMI Aptio IV `alg=1` sections); `false` selects `mPbit = 4` (EFI Standard).
+/// Port of EDK2 `BaseTools/Source/C/Common/Decompress.c`.
+pub fn decompress_efi_tiano(payload: &[u8], tiano: bool) -> Result<Vec<u8>, String> {
+    const BITBUFSIZ: u32 = 32;
+    const MAXMATCH: usize = 256;
+    const THRESHOLD: usize = 3;
+    const CODE_BIT: usize = 16;
+    const NC: usize = 0xff + MAXMATCH + 2 - THRESHOLD; // 510
+    const CBIT: u32 = 9;
+    const EFIPBIT: u32 = 4;
+    const MAXPBIT: u32 = 5;
+    const TBIT: u32 = 5;
+    const MAXNP: usize = (1usize << MAXPBIT) - 1; // 31
+    const NT: usize = CODE_BIT + 3; // 19
+    const NPT: usize = if NT > MAXNP { NT } else { MAXNP }; // 31
+
+    if payload.len() < 8 {
+        return Err("EFI/Tiano stream shorter than 8 bytes".to_string());
+    }
+    let comp_size = read_u32_le(payload, 0).unwrap_or(0) as usize;
+    let orig_size = read_u32_le(payload, 4).unwrap_or(0) as usize;
+    if comp_size.checked_add(8).map_or(true, |end| end > payload.len()) {
+        return Err(format!(
+            "EFI/Tiano comp_size {comp_size} + 8 exceeds payload len {}",
+            payload.len()
+        ));
+    }
+    if orig_size > MAX_DECOMPRESS_BYTES {
+        return Err(format!(
+            "EFI/Tiano orig_size {orig_size} exceeds cap {MAX_DECOMPRESS_BYTES}"
+        ));
+    }
+    if orig_size == 0 {
+        return Ok(Vec::new());
+    }
+
+    #[derive(Clone, Copy)]
+    enum Slot {
+        Table(usize),
+        Left(usize),
+        Right(usize),
+    }
+
+    struct Sd<'a> {
+        src: &'a [u8],
+        dst: Vec<u8>,
+        out_buf: usize,
+        in_buf: usize,
+        bit_count: u32,
+        bit_buf: u32,
+        sub_bit_buf: u32,
+        block_size: usize,
+        comp_size: usize,
+        orig_size: usize,
+        pbit: u32,
+        bad_table: bool,
+        left: [u16; 2 * NC - 1],
+        right: [u16; 2 * NC - 1],
+        c_len: [u8; NC],
+        pt_len: [u8; NPT],
+        c_table: [u16; 4096],
+        pt_table: [u16; 256],
+    }
+
+    impl<'a> Sd<'a> {
+        fn fill_buf(&mut self, mut num_bits: u32) {
+            self.bit_buf = ((self.bit_buf as u64) << num_bits) as u32;
+            while num_bits > self.bit_count {
+                num_bits -= self.bit_count;
+                self.bit_buf |= ((self.sub_bit_buf as u64) << num_bits) as u32;
+                if self.comp_size > 0 {
+                    self.comp_size -= 1;
+                    self.sub_bit_buf = self.src[self.in_buf] as u32;
+                    self.in_buf += 1;
+                    self.bit_count = 8;
+                } else {
+                    self.sub_bit_buf = 0;
+                    self.bit_count = 8;
+                }
+            }
+            self.bit_count -= num_bits;
+            self.bit_buf |= self.sub_bit_buf >> self.bit_count;
+        }
+
+        fn get_bits(&mut self, num_bits: u32) -> u32 {
+            if num_bits == 0 {
+                return 0;
+            }
+            let out = self.bit_buf >> (BITBUFSIZ - num_bits);
+            self.fill_buf(num_bits);
+            out
+        }
+
+        fn read_slot(&self, slot: Slot, table: &[u16]) -> u16 {
+            match slot {
+                Slot::Table(i) => table[i],
+                Slot::Left(i) => self.left[i],
+                Slot::Right(i) => self.right[i],
+            }
+        }
+
+        fn write_slot(&mut self, slot: Slot, table: &mut [u16], value: u16) {
+            match slot {
+                Slot::Table(i) => table[i] = value,
+                Slot::Left(i) => self.left[i] = value,
+                Slot::Right(i) => self.right[i] = value,
+            }
+        }
+
+        fn make_table(&mut self, num_char: usize, is_c_table: bool, table_bits: u32) -> bool {
+            let mut count = [0u16; 17];
+            let mut weight = [0u16; 17];
+            let mut start = [0u16; 18];
+
+            for i in 0..num_char {
+                let l = if is_c_table { self.c_len[i] } else { self.pt_len[i] };
+                if l > 16 {
+                    return false;
+                }
+                count[l as usize] += 1;
+            }
+            start[1] = 0;
+            for i in 1..=16 {
+                start[i + 1] = start[i].wrapping_add(count[i].wrapping_shl(16 - i as u32));
+            }
+            if start[17] != 0 {
+                return false;
+            }
+
+            let ju_bits = 16 - table_bits;
+            for i in 1..=table_bits as usize {
+                start[i] >>= ju_bits;
+                weight[i] = 1u16 << (table_bits as usize - i);
+            }
+            for i in (table_bits as usize + 1)..=16 {
+                weight[i] = 1u16 << (16 - i);
+            }
+
+            let mut table: Vec<u16> = if is_c_table {
+                self.c_table.to_vec()
+            } else {
+                self.pt_table.to_vec()
+            };
+
+            let mut index = (start[table_bits as usize + 1] >> ju_bits) as usize;
+            if index != 0 {
+                let index3 = 1usize << table_bits;
+                while index != index3 {
+                    table[index] = 0;
+                    index += 1;
+                }
+            }
+
+            let mut avail = num_char as u16;
+            let mask: u16 = 1u16 << (15 - table_bits);
+            let max_table_length: usize = 1usize << table_bits;
+
+            for ch in 0..num_char {
+                let len = if is_c_table { self.c_len[ch] } else { self.pt_len[ch] } as usize;
+                if len == 0 || len >= 17 {
+                    continue;
+                }
+                let next_code = start[len].wrapping_add(weight[len]);
+                if len <= table_bits as usize {
+                    let s = start[len] as usize;
+                    let n = next_code as usize;
+                    if s >= n || n > max_table_length {
+                        return false;
+                    }
+                    for entry in &mut table[s..n] {
+                        *entry = ch as u16;
+                    }
+                } else {
+                    let mut index3 = start[len];
+                    let mut slot = Slot::Table((index3 >> ju_bits) as usize);
+                    let mut remaining = len - table_bits as usize;
+                    while remaining != 0 {
+                        if self.read_slot(slot, &table) == 0 {
+                            if avail as usize >= self.left.len() {
+                                return false;
+                            }
+                            let new_node = avail;
+                            self.left[new_node as usize] = 0;
+                            self.right[new_node as usize] = 0;
+                            self.write_slot(slot, &mut table, new_node);
+                            avail += 1;
+                        }
+                        let p = self.read_slot(slot, &table) as usize;
+                        slot = if (index3 & mask) != 0 {
+                            Slot::Right(p)
+                        } else {
+                            Slot::Left(p)
+                        };
+                        index3 <<= 1;
+                        remaining -= 1;
+                    }
+                    self.write_slot(slot, &mut table, ch as u16);
+                }
+                start[len] = next_code;
+            }
+
+            if is_c_table {
+                self.c_table.copy_from_slice(&table[..4096]);
+            } else {
+                self.pt_table.copy_from_slice(&table[..256]);
+            }
+            true
+        }
+
+        fn decode_p(&mut self) -> u32 {
+            let mut val = self.pt_table[(self.bit_buf >> (BITBUFSIZ - 8)) as usize] as usize;
+            if val >= MAXNP {
+                let mut mask = 1u32 << (BITBUFSIZ - 1 - 8);
+                loop {
+                    if (self.bit_buf & mask) != 0 {
+                        val = self.right[val] as usize;
+                    } else {
+                        val = self.left[val] as usize;
+                    }
+                    mask >>= 1;
+                    if val < MAXNP {
+                        break;
+                    }
+                }
+            }
+            self.fill_buf(self.pt_len[val] as u32);
+            let mut pos = val as u32;
+            if val > 1 {
+                pos = (1u32 << (val - 1)) + self.get_bits((val - 1) as u32);
+            }
+            pos
+        }
+
+        fn read_pt_len(&mut self, nn: usize, nbit: u32, special: i32) -> bool {
+            let number = self.get_bits(nbit) as usize;
+            if number == 0 {
+                let char_c = self.get_bits(nbit) as u16;
+                for entry in self.pt_table.iter_mut() {
+                    *entry = char_c;
+                }
+                for entry in self.pt_len.iter_mut() {
+                    *entry = 0;
+                }
+                return true;
+            }
+
+            let mut index = 0usize;
+            while index < number && index < NPT {
+                let mut char_c = (self.bit_buf >> (BITBUFSIZ - 3)) as u16;
+                if char_c == 7 {
+                    let mut mask = 1u32 << (BITBUFSIZ - 1 - 3);
+                    while (mask & self.bit_buf) != 0 {
+                        mask >>= 1;
+                        char_c += 1;
+                    }
+                }
+                self.fill_buf(if char_c < 7 { 3 } else { (char_c - 3) as u32 });
+                self.pt_len[index] = char_c as u8;
+                index += 1;
+
+                if special >= 0 && index == special as usize {
+                    let mut cc = self.get_bits(2) as i32;
+                    cc -= 1;
+                    while cc >= 0 && index < NPT {
+                        self.pt_len[index] = 0;
+                        index += 1;
+                        cc -= 1;
+                    }
+                }
+            }
+            while index < nn && index < NPT {
+                self.pt_len[index] = 0;
+                index += 1;
+            }
+            self.make_table(nn, false, 8)
+        }
+
+        fn read_c_len(&mut self) -> bool {
+            let number = self.get_bits(CBIT) as usize;
+            if number == 0 {
+                let char_c = self.get_bits(CBIT) as u16;
+                for entry in self.c_len.iter_mut() {
+                    *entry = 0;
+                }
+                for entry in self.c_table.iter_mut() {
+                    *entry = char_c;
+                }
+                return true;
+            }
+
+            let mut index = 0usize;
+            while index < number {
+                let mut char_c =
+                    self.pt_table[(self.bit_buf >> (BITBUFSIZ - 8)) as usize] as usize;
+                if char_c >= NT {
+                    let mut mask = 1u32 << (BITBUFSIZ - 1 - 8);
+                    loop {
+                        if (self.bit_buf & mask) != 0 {
+                            char_c = self.right[char_c] as usize;
+                        } else {
+                            char_c = self.left[char_c] as usize;
+                        }
+                        mask >>= 1;
+                        if char_c < NT {
+                            break;
+                        }
+                    }
+                }
+                self.fill_buf(self.pt_len[char_c] as u32);
+                if char_c <= 2 {
+                    let count = match char_c {
+                        0 => 1usize,
+                        1 => (self.get_bits(4) + 3) as usize,
+                        _ => (self.get_bits(CBIT) + 20) as usize,
+                    };
+                    for _ in 0..count {
+                        if index < NC {
+                            self.c_len[index] = 0;
+                        }
+                        index += 1;
+                    }
+                } else {
+                    if index < NC {
+                        self.c_len[index] = (char_c - 2) as u8;
+                    }
+                    index += 1;
+                }
+            }
+            while index < NC {
+                self.c_len[index] = 0;
+                index += 1;
+            }
+            self.make_table(NC, true, 12)
+        }
+
+        fn decode_c(&mut self) -> u16 {
+            if self.block_size == 0 {
+                self.block_size = self.get_bits(16) as usize;
+                if !self.read_pt_len(NT, TBIT, 3) {
+                    self.bad_table = true;
+                    return 0;
+                }
+                if !self.read_c_len() {
+                    self.bad_table = true;
+                    return 0;
+                }
+                if !self.read_pt_len(MAXNP, self.pbit, -1) {
+                    self.bad_table = true;
+                    return 0;
+                }
+            }
+
+            self.block_size = self.block_size.saturating_sub(1);
+            let mut index2 = self.c_table[(self.bit_buf >> (BITBUFSIZ - 12)) as usize] as usize;
+            if index2 >= NC {
+                let mut mask = 1u32 << (BITBUFSIZ - 1 - 12);
+                loop {
+                    if (self.bit_buf & mask) != 0 {
+                        index2 = self.right[index2] as usize;
+                    } else {
+                        index2 = self.left[index2] as usize;
+                    }
+                    mask >>= 1;
+                    if index2 < NC {
+                        break;
+                    }
+                }
+            }
+            self.fill_buf(self.c_len[index2] as u32);
+            index2 as u16
+        }
+
+        fn decode(&mut self) {
+            loop {
+                let char_c = self.decode_c();
+                if self.bad_table {
+                    return;
+                }
+                if char_c < 256 {
+                    if self.out_buf >= self.orig_size {
+                        return;
+                    }
+                    self.dst[self.out_buf] = char_c as u8;
+                    self.out_buf += 1;
+                    if self.out_buf >= self.orig_size {
+                        return;
+                    }
+                } else {
+                    let mut bytes_remain =
+                        char_c as i32 - (0xff + 1 - THRESHOLD as i32);
+                    let pos = self.decode_p();
+                    let mut data_idx = self.out_buf as isize - pos as isize - 1;
+                    bytes_remain -= 1;
+                    while bytes_remain >= 0 {
+                        if self.out_buf >= self.orig_size {
+                            return;
+                        }
+                        if data_idx < 0 || data_idx >= self.orig_size as isize {
+                            self.bad_table = true;
+                            return;
+                        }
+                        self.dst[self.out_buf] = self.dst[data_idx as usize];
+                        self.out_buf += 1;
+                        data_idx += 1;
+                        bytes_remain -= 1;
+                    }
+                    if self.out_buf >= self.orig_size {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sd = Sd {
+        src: &payload[8..8 + comp_size],
+        dst: vec![0u8; orig_size],
+        out_buf: 0,
+        in_buf: 0,
+        bit_count: 0,
+        bit_buf: 0,
+        sub_bit_buf: 0,
+        block_size: 0,
+        comp_size,
+        orig_size,
+        pbit: if tiano { MAXPBIT } else { EFIPBIT },
+        bad_table: false,
+        left: [0u16; 2 * NC - 1],
+        right: [0u16; 2 * NC - 1],
+        c_len: [0u8; NC],
+        pt_len: [0u8; NPT],
+        c_table: [0u16; 4096],
+        pt_table: [0u16; 256],
+    };
+    sd.fill_buf(BITBUFSIZ);
+    sd.decode();
+    if sd.bad_table {
+        return Err("EFI/Tiano decompress failed: bad Huffman table or match distance".to_string());
+    }
+    Ok(sd.dst)
 }
 
 pub fn parse_te_image(bytes: &[u8]) -> Option<TeImage> {
@@ -443,7 +904,7 @@ pub fn parse_te_image(bytes: &[u8]) -> Option<TeImage> {
     }
     let machine = read_u16_le(bytes, 2)?;
     let num_sections = bytes[4];
-    let stripped_size = read_u16_le(bytes, 5)?;
+    let stripped_size = read_u16_le(bytes, 6)?;
     let entry_rva = read_u32_le(bytes, 8)?;
     let base_of_code = read_u32_le(bytes, 12)?;
     let image_base = read_u64_le(bytes, 16)?;
@@ -640,7 +1101,7 @@ fn validate_fv_header_at(region: &[u8], fv_start: usize) -> Option<(u64, usize, 
     let ext_header_offset = read_u16_le(region, fv_start + 0x34)?;
     let revision = region[fv_start + 0x37];
 
-    if revision != 2 || header_length < 0x38 || header_length % 8 != 0 {
+    if (revision != 1 && revision != 2) || header_length < 0x38 || header_length % 8 != 0 {
         return None;
     }
     if fv_start + header_length > region.len() {
@@ -680,7 +1141,7 @@ fn validate_fv_header_at(region: &[u8], fv_start: usize) -> Option<(u64, usize, 
         return None;
     }
     // Reject obvious false positives unless FS GUID is known OR checksum is valid with aligned blocks.
-    let known_fs = fs_guid == FFS2_GUID || fs_guid == FFS3_GUID;
+    let known_fs = fs_guid == FFS1_GUID || fs_guid == FFS2_GUID || fs_guid == FFS3_GUID;
     if !known_fs && !checksum_valid {
         return None;
     }
@@ -777,7 +1238,7 @@ fn scan_volumes_in_region(
         state.volumes.push(vol);
         found_paths.push(logical_path.clone());
 
-        if fs_guid == FFS2_GUID || fs_guid == FFS3_GUID {
+        if fs_guid == FFS1_GUID || fs_guid == FFS2_GUID || fs_guid == FFS3_GUID {
             let mut file_area_start = fv_start + header_length;
             if ext_header_offset as usize >= header_length
                 && fv_start + ext_header_offset as usize + 20 <= observed_end
@@ -804,7 +1265,7 @@ fn scan_volumes_in_region(
             state.volumes[vol_idx].files = files;
         } else {
             state.note_limitation(format!(
-                "Volume {logical_path} uses non-FFS2/3 filesystem GUID {fs_guid}"
+                "Volume {logical_path} uses non-FFS1/2/3 filesystem GUID {fs_guid}"
             ));
         }
 
@@ -1049,9 +1510,19 @@ fn walk_section_chain(
         if type_code == 0x01 && observed_len >= common_hdr_len + 5 {
             let ctype = region[cursor + common_hdr_len + 4];
             hdr_len += 5;
+            let payload_start = cursor + hdr_len;
+            let raw_payload = &region[payload_start.min(sec_end)..sec_end];
+            let declared_uncompressed_len = read_u32_le(region, cursor + common_hdr_len).unwrap_or(0);
+            let lzma_declared_size = read_u64_le(raw_payload, 5);
+            let looks_like_lzma_alone = raw_payload.len() >= 14
+                && raw_payload[0] == 0x5D
+                && (lzma_declared_size == Some(u64::MAX)
+                    || declared_uncompressed_len == 0
+                    || lzma_declared_size == Some(declared_uncompressed_len as u64));
             comp_kind = match ctype {
                 0 => CompressionKind::None,
                 1 => CompressionKind::EfiStandard,
+                2 if looks_like_lzma_alone => CompressionKind::LzmaCustom,
                 _ => CompressionKind::Unknown,
             };
         } else if type_code == 0x02 && observed_len >= common_hdr_len + 20 {
@@ -1154,6 +1625,8 @@ fn walk_section_chain(
                 CompressionKind::LzmaCustom
                     | CompressionKind::LzmaF86
                     | CompressionKind::AmdZlib
+                    | CompressionKind::EfiStandard
+                    | CompressionKind::Tiano
             )
         {
             match decompress_section(comp_kind, payload) {
@@ -1391,6 +1864,65 @@ mod tests {
         assert_eq!(scan.volumes.len(), 2, "expected outer + K1 embedded FV");
         assert_eq!(scan.volumes[1].depth, 1);
         assert_eq!(scan.volumes[1].files[0].ui_name.as_deref(), Some("Test"));
+    }
+
+    #[test]
+    fn tiano_and_efi_standard_decompress() {
+        // Tiano (pbit=5) stream generated by uefi_firmware.efi_compressor.TianoCompress.
+        let payload = [
+            0x27, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x1a, 0x42, 0x72, 0x89,
+            0x6b, 0x78, 0x19, 0xf7, 0x03, 0xe2, 0x90, 0x71, 0x56, 0xab, 0x02, 0x0a, 0x09,
+            0x38, 0x2f, 0xe9, 0x1c, 0x02, 0xbb, 0x4c, 0xd0, 0xd6, 0xd6, 0xe9, 0x8c, 0x83,
+            0x1c, 0xed, 0x02, 0xde, 0x36, 0xfc, 0x00, 0x00,
+        ];
+        let out = decompress_section(CompressionKind::EfiStandard, &payload).unwrap();
+        assert_eq!(out, b"hello RSLEIGH tiano test!".repeat(8));
+    }
+
+    #[test]
+    fn legacy_lzma_compression_section_decompresses_ctype2() {
+        let inner_ui = build_section(0x15, &[], &[b'A', 0, b'M', 0, b'I', 0, 0, 0]);
+        let inner_drv = build_ffs_file([0x44; 16], 0x07, &inner_ui);
+        let inner_fv = build_fv(&[inner_drv]);
+
+        let mut compressed = Vec::new();
+        lzma_rs::lzma_compress(&mut std::io::Cursor::new(&inner_fv), &mut compressed).unwrap();
+
+        let mut hdr_extra = Vec::new();
+        hdr_extra.extend_from_slice(&(inner_fv.len() as u32).to_le_bytes());
+        hdr_extra.push(2); // AMI Aptio legacy LZMA encoding
+        let comp_section = build_section(0x01, &hdr_extra, &compressed);
+        let ffs = build_ffs_file([0x55; 16], 0x02, &comp_section);
+        let fv = build_fv(&[ffs]);
+
+        let scan = scan_firmware(&fv);
+        assert_eq!(scan.volumes.len(), 2, "legacy LZMA section should expose inner FV");
+        assert_eq!(scan.volumes[1].files.len(), 1);
+        assert_eq!(scan.volumes[1].files[0].ui_name.as_deref(), Some("AMI"));
+        assert!(!scan.limitations.iter().any(|l| l.contains("Unsupported compression")));
+    }
+
+    #[test]
+    fn fv_rev1_ffs1_scans_files() {
+        let body = build_section(0x19, &[], b"aptio4");
+        let ffs = build_ffs_file([0x33; 16], 0x02, &body);
+        let mut fv = build_fv(&[ffs]);
+        // Switch to volume revision 1 + FFS1 GUID and recompute header checksum.
+        fv[0x10..0x20].copy_from_slice(&[
+            0xd9, 0x54, 0x93, 0x7a, 0x68, 0x04, 0x4a, 0x44, 0x81, 0xce, 0x0b, 0xf6, 0x17,
+            0xd8, 0x90, 0xdf,
+        ]);
+        fv[0x37] = 1;
+        let mut sum: u16 = 0;
+        for off in (0..0x48).step_by(2) {
+            sum = sum.wrapping_add(read_u16_le(&fv, off).unwrap());
+        }
+        let csum = 0u16.wrapping_sub(sum);
+        fv[0x32..0x34].copy_from_slice(&csum.to_le_bytes());
+        let scan = scan_firmware(&fv);
+        assert_eq!(scan.volumes.len(), 1);
+        assert_eq!(scan.volumes[0].revision, 1);
+        assert_eq!(scan.volumes[0].files.len(), 1);
     }
 
     #[test]

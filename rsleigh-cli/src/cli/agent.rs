@@ -521,7 +521,9 @@ mod card;
 mod compare;
 mod containers;
 mod contracts;
+mod coreboot;
 mod evidence;
+mod firmware_params;
 mod index;
 mod investigation;
 mod lookup;
@@ -943,6 +945,10 @@ fn run_operation(
         "uefi-hii" => uefi::hii(&args[1], binary()?, args),
         "uefi-extract" => uefi::extract(&args[1], binary()?, args),
         "uefi-decompile" => uefi::decompile(&args[1], binary()?, args),
+        "uefi-gpio" => uefi::gpio(&args[1], binary()?, args),
+        "uefi-autoport" => uefi::autoport(&args[1], binary()?, args),
+        "coreboot-inspect" => coreboot::inspect(&args[1], binary()?, args),
+        "firmware-params" => firmware_params::run(&args[1], binary()?, args),
         other => Err(AgentError::new(
             "command_failed",
             format!("operation {other} has no handler"),

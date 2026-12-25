@@ -178,6 +178,14 @@ const LEGACY_USAGE: &[(&str, &str)] = &[
         "Scan for vulnerability patterns",
     ),
     (
+        "rsleigh <binary> --raw <arch> --layout <layout.json> [--max-functions N] --summary",
+        "Summarize functions in a segmented raw image",
+    ),
+    (
+        "rsleigh <binary> --raw <arch> --layout <layout.json> [--max-functions N] --vulnscan",
+        "Scan segmented raw functions for vulnerability patterns",
+    ),
+    (
         "rsleigh <binary> --smt-explore <func> [--smt-summaries] [--json]",
         "SMT taint-flow proof (requires --features smt)",
     ),
@@ -225,6 +233,18 @@ const LEGACY_USAGE: &[(&str, &str)] = &[
     (
         "rsleigh <binary> --raw <arch>",
         "Load raw binary (mips32/arm32/x86-64/...)",
+    ),
+    (
+        "rsleigh <binary> --raw <arch> --layout <layout.json>",
+        "Load segmented raw image (raw-segments/v1 layout)",
+    ),
+    (
+        "rsleigh <binary> --raw <arch> --segment OFF:SIZE:BASE[:NAME]",
+        "Load a raw segment slice from the input file",
+    ),
+    (
+        "rsleigh <binary> --container-inspect [--json]",
+        "Inspect generic firmware containers (TOC, ELF, LZ4, tar, zip)",
     ),
 ];
 

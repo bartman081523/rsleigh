@@ -2,6 +2,7 @@
 //! generated usage text, and documentation drift tests all read this catalog,
 //! so an accepted flag cannot be missing from discovery output.
 use super::*;
+use crate::uefi::autoport::MAX_AUTOPORT_FINDINGS;
 
 /// Value accepted by a flag. Switches take no value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -957,6 +958,107 @@ pub(super) const OPERATIONS: &[Operation] = &[
             argv: &["FILE", "--uefi-decompile", "DIR", "--json"],
             exits: EXIT_EVIDENCE,
             description: "Decompile UEFI modules into DIR",
+        }],
+    },
+    Operation {
+        id: "coreboot-inspect",
+        mode: switch("--coreboot-inspect", "Inspect coreboot FMAP and CBFS areas and files"),
+        schema: "rsleigh.coreboot-inspect/v1",
+        summary: "Parse coreboot FMAP (__FMAP__) and CBFS (CBRO/LARCHIVE) container structures",
+        target: Target::Binary,
+        positional: None,
+        flags: &[JSON],
+        effects: &[("reads_binary", "always")],
+        limits: &[],
+        examples: &[Example {
+            argv: &["FILE", "--coreboot-inspect", "--json"],
+            exits: EXIT_EVIDENCE,
+            description: "Inspect a coreboot image for FMAP and CBFS contents",
+        }],
+    },
+    Operation {
+        id: "uefi-gpio",
+        mode: switch(
+            "--uefi-gpio",
+            "Detect GPIO pad tables (Coreboot DW0 signature, Intel FSP GPIO_INIT_CONFIG across Skylake..Raptor Lake profiles, AMD synthetic-bank/remote/banked ACPI MMIO GPIO evidence, or legacy Intel PCH stock pin tables and literal/module evidence)",
+        ),
+        schema: "rsleigh.uefi-gpio/v1",
+        summary: "Extract Alder Lake GPIO tables and coreboot header, Intel FSP GPIO_INIT_CONFIG tables for all available generation profiles, AMD ACPI MMIO GPIO/remote/banked accesses and APCB v2/v3/TOKN blocks, or legacy Intel PCH vendor stock pin tables (SBPEI-style sparse override lists and LP-mode full 96-entry tables) plus literal/module evidence",
+        target: Target::Binary,
+        positional: None,
+        flags: &[
+            value(
+                "--platform",
+                Kind::Text,
+                "NAME",
+                "Platform backend: auto, alderlake, amd-sb800, intel-pch, or Intel FSP profile (skylake-fsp, kabylake-fsp, amberlake-fsp, coffeelake-fsp, cometlake-fsp, icelake-fsp, tigerlake-fsp, alderlake-fsp, raptorlake-fsp)",
+            ),
+            JSON,
+        ],
+        effects: &[("reads_binary", "always")],
+        limits: &[],
+        examples: &[Example {
+            argv: &["FILE", "--uefi-gpio", "--json"],
+            exits: EXIT_EVIDENCE,
+            description: "Detect GPIO tables (Alder Lake, Intel FSP profiles), ACPI MMIO/GPIO evidence (AMD), or legacy Intel PCH stock tables and literals",
+        }],
+    },
+    Operation {
+        id: "uefi-autoport",
+        mode: switch(
+            "--uefi-autoport",
+            "Reconstruct generic coreboot autoport GPIO state from vendor stock ROM tables and optionally audit against a coreboot gpio.c source",
+        ),
+        schema: "rsleigh.uefi-autoport/v1",
+        summary: "Reconstruct normalized stock pin state (tri-state Known/Unknown) for Intel PCH, Intel FSP, Alder Lake, or AMD SB800/APCB evidence; simulate legacy PCH register writes or AMD MMIO accesses; optionally parse any coreboot gpio.c (legacy pch_gpio_map bitfields, PAD_CFG_* or soc_amd_gpio macros) and emit proved vendor-vs-coreboot mismatch findings",
+        target: Target::Binary,
+        positional: None,
+        flags: &[
+            value(
+                "--platform",
+                Kind::Text,
+                "NAME",
+                "Platform backend: auto, intel-pch, intel-fsp, alderlake, amd-sb800, or an Intel FSP profile (skylake-fsp, kabylake-fsp, amberlake-fsp, coffeelake-fsp, cometlake-fsp, icelake-fsp, tigerlake-fsp, alderlake-fsp, raptorlake-fsp)",
+            ),
+            value(
+                "--coreboot-gpio",
+                Kind::Path,
+                "FILE",
+                "Optional coreboot gpio.c source to parse and audit against the reconstructed stock state",
+            ),
+            repeated(
+                "--coreboot-board",
+                Kind::Path,
+                "FILE|DIR",
+                "Optional coreboot board directory or file(s) (Kconfig, Kconfig.name, board_info.txt, devicetree.cb, hda_verb.c, data.vbt) to parse board metadata",
+            ),
+            JSON,
+        ],
+        effects: &[("reads_binary", "always")],
+        limits: &[("findings_cap", MAX_AUTOPORT_FINDINGS as u64)],
+        examples: &[Example {
+            argv: &["FILE", "--uefi-autoport", "--json"],
+            exits: EXIT_EVIDENCE,
+            description: "Reconstruct normalized stock GPIO state and simulator register trace",
+        }],
+    },
+    Operation {
+        id: "firmware-params",
+        mode: switch(
+            "--firmware-params",
+            "Extract VBT, HDA verbs, SMBIOS/DMI and FSP parameter structures",
+        ),
+        schema: "rsleigh.firmware-params/v1",
+        summary: "Extract VBT/BIOS Data Block, HDA codec verb groups and codec IDs, SMBIOS/DMI entry points and board part-number strings, and Intel FSP INFO_HEADER blocks from a firmware image and its decompressed UEFI payloads",
+        target: Target::Binary,
+        positional: None,
+        flags: &[JSON],
+        effects: &[("reads_binary", "always")],
+        limits: &[],
+        examples: &[Example {
+            argv: &["FILE", "--firmware-params", "--json"],
+            exits: EXIT_EVIDENCE,
+            description: "Extract VBT, HDA verb tables, SMBIOS/DMI and FSP parameter structures",
         }],
     },
 ];

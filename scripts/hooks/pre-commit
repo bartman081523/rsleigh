@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Fast regression gate for the UEFI/autoport/coreboot/raw-analysis modules.
+#
+# Install as a git pre-commit hook:
+#   git config core.hooksPath scripts/hooks
+# or copy/link this file to .git/hooks/pre-commit.
+#
+# Runs the rsleigh-cli unit tests (including autoport, firmware_params,
+# GPIO/FSP, coreboot FMAP/CBFS and raw layout/search regressions) and the
+# focused integration suites. Override the target dir with CARGO_TARGET_DIR
+# if you build out-of-tree.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$REPO_ROOT"
+
+if [ ! -f rsleigh-cli/Cargo.toml ]; then
+    echo "pre-commit: not an rsleigh checkout: $REPO_ROOT" >&2
+    exit 1
+fi
+
+# On the local development host the default in-tree target/ lives on a nearly
+# full volume; reuse the out-of-tree target directory when it already exists.
+if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -d /run/media/julian/ML2/rsleigh-target ]; then
+    export CARGO_TARGET_DIR=/run/media/julian/ML2/rsleigh-target
+fi
+
+cargo test --offline -p rsleigh-cli --lib --test agent_uefi --test raw_analysis --test baseband_container --test agent_contracts "$@"

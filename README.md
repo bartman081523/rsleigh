@@ -282,8 +282,22 @@ rsleigh ./firmware.bin --raw arm32 --base 0x08000000
 rsleigh ./firmware.bin --raw arm32 --base 0x08000000 0x08001235
 ```
 
-The second raw example selects a Thumb function for pseudocode. Raw firmware
-uses a separate frontend; see [raw workflow limits](docs/cli-reference.md#raw-firmware-and-webassembly).
+Firmware containers with multiple load addresses can be inspected and analyzed
+as a whole:
+
+```bash
+rsleigh ./modem.bin --container-inspect --json
+rsleigh ./modem.bin --raw arm32 --layout layout.json --summary
+rsleigh ./modem.bin --raw arm32 --layout layout.json --search-file queries.tsv
+rsleigh ./modem.bin --raw arm32 --layout layout.json --vulnscan --findings-ndjson
+rsleigh ./modem.bin --raw arm32 --segment 0x200:0x170c:0x40000000:BOOT
+```
+
+The odd raw address example selects a Thumb function for decompilation or
+disassembly (`--disasm ADDR --json`). Batch search and raw IOC/vulnscan modes
+emit structured JSON (`rsleigh.raw-search/v1`, `rsleigh.finding/v1`) and work
+over segmented layouts. Raw firmware uses a separate frontend; see
+[raw workflow limits](docs/cli-reference.md#raw-firmware-and-webassembly).
 
 ## Documentation
 

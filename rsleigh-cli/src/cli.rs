@@ -11,6 +11,9 @@
 mod agent;
 
 use crate::arm32_raw;
+use crate::raw_engine;
+use crate::raw_layout::{self, RawSegment};
+use crate::raw_search;
 use crate::wasm;
 
 use std::path::Path;
@@ -23,6 +26,16 @@ static ANNOTATE_CRYPTO: AtomicBool = AtomicBool::new(false);
 /// without its signature blob. Standard `Object::parse` rejects those with
 /// "End of attribute certificates table is after the end of the PE binary".
 pub(crate) fn parse_object_lenient(data: &[u8]) -> goblin::error::Result<goblin::Object<'_>> {
+    // Guard against goblin's TE header underflow on truncated/malformed TE
+    // images (`stripped_size < sizeof(TeHeader)`).
+    if data.len() >= 8 && &data[0..2] == b"VZ" {
+        let stripped = u16::from_le_bytes([data[6], data[7]]);
+        if stripped < 40 {
+            return Err(goblin::error::Error::Malformed(
+                "TE header stripped_size smaller than header size".to_string(),
+            ));
+        }
+    }
     match goblin::Object::parse(data) {
         Ok(o) => Ok(o),
         Err(e) => {
@@ -44,7 +57,7 @@ pub(crate) fn parse_object_lenient(data: &[u8]) -> goblin::error::Result<goblin:
     }
 }
 
-fn maybe_annotate_crypto(s: String) -> String {
+pub(crate) fn maybe_annotate_crypto(s: String) -> String {
     if ANNOTATE_CRYPTO.load(Ordering::Relaxed) {
         rsleigh_decompile::crypto_constants::rewrite_text(&s)
     } else {
@@ -153,6 +166,7 @@ pub fn entrypoint() {
     let summary_mode = args.iter().any(|a| a == "--summary");
     let xrefs_mode = args.iter().any(|a| a == "--xrefs");
     let search_mode = args.iter().any(|a| a == "--search");
+    let search_file_mode = args.iter().any(|a| a == "--search-file");
     let vulnscan_mode = args.iter().any(|a| a == "--vulnscan");
     let ioc_mode = args.iter().any(|a| a == "--ioc");
     let findings_ndjson = args.iter().any(|a| a == "--findings-ndjson");
@@ -173,6 +187,28 @@ pub fn entrypoint() {
     let callgraph_mode = args.iter().any(|a| a == "--callgraph");
     let seh_fixpoint_mode = args.iter().any(|a| a == "--seh-fixpoint");
     let sections_mode = args.iter().any(|a| a == "--sections");
+    let container_inspect_mode = args.iter().any(|a| a == "--container-inspect");
+    let inspect_json = args.iter().any(|a| a == "--json");
+
+    if container_inspect_mode {
+        let data = match std::fs::read(binary_path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        };
+        let report = raw_layout::inspect_container(binary_path, &data);
+        if inspect_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            print!("{}", raw_layout::format_container_inspect_text(&report));
+        }
+        return;
+    }
 
     // VM-helper flags. All take a comma-separated list of hex addresses
     // (or a single address) and emit one line per handler.
@@ -663,6 +699,7 @@ pub fn entrypoint() {
     if summary_mode
         || xrefs_mode
         || search_mode
+        || search_file_mode
         || vulnscan_mode
         || callgraph_mode
         || ioc_mode
@@ -677,13 +714,116 @@ pub fn entrypoint() {
                 std::process::exit(1);
             }
         };
+        let raw_mode = match raw_layout::parse_raw_mode(&args, &data) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        };
         let bp = binary_path.clone();
         let args_clone = args.clone();
         let t = std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
             .spawn(move || {
                 if summary_mode {
-                    run_summary(&bp, &data);
+                    if let Some((arch, segs)) = raw_mode.as_ref() {
+                        raw_engine::run_summary_raw(*arch, segs, &args_clone);
+                    } else {
+                        run_summary(&bp, &data);
+                    }
+                } else if search_file_mode {
+                    let query_path = args_clone
+                        .iter()
+                        .position(|a| a == "--search-file")
+                        .and_then(|i| args_clone.get(i + 1))
+                        .cloned()
+                        .unwrap_or_default();
+                    let max_hits = args_clone
+                        .iter()
+                        .position(|a| a == "--max-hits")
+                        .and_then(|i| args_clone.get(i + 1))
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| *n > 0)
+                        .unwrap_or(8);
+                    if query_path.is_empty() {
+                        eprintln!("Usage: rsleigh <binary> --search-file <queries.tsv> [--json] [--max-hits N]");
+                        return;
+                    }
+                    let query_content = match std::fs::read_to_string(&query_path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("Error: cannot read {}: {}", query_path, e);
+                            return;
+                        }
+                    };
+                    let queries = raw_search::parse_query_file(&query_content);
+                    if let Some((arch, segs)) = raw_mode.as_ref() {
+                        let result = raw_search::batch_search(*arch, segs, &queries, max_hits);
+                        eprintln!(
+                            "Matched {} of {} queries ({} total hits) across {} bytes",
+                            result.matched_queries,
+                            result.queries,
+                            result.total_matches,
+                            result.total_bytes
+                        );
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&raw_search::batch_search_json(&result))
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        match parse_object_lenient(&data) {
+                            Ok(obj) => {
+                                if let Some((arch, segs, _syms)) = parse_binary(&obj, &data) {
+                                    let raw_segments: Vec<raw_layout::RawSegment> = segs
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, &(va, sz, fo))| {
+                                            let start = fo as usize;
+                                            let end = start.saturating_add(sz as usize);
+                                            if start >= data.len() || sz == 0 {
+                                                return None;
+                                            }
+                                            let end = end.min(data.len());
+                                            Some(raw_layout::RawSegment {
+                                                name: format!("seg{}", idx),
+                                                load_addr: va,
+                                                kind: "code".to_string(),
+                                                file_offset: fo,
+                                                data: data[start..end].to_vec(),
+                                            })
+                                        })
+                                        .collect();
+                                    let result = raw_search::batch_search(
+                                        arch,
+                                        &raw_segments,
+                                        &queries,
+                                        max_hits,
+                                    );
+                                    eprintln!(
+                                        "Matched {} of {} queries ({} total hits) across {} bytes",
+                                        result.matched_queries,
+                                        result.queries,
+                                        result.total_matches,
+                                        result.total_bytes
+                                    );
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(
+                                            &raw_search::batch_search_json(&result)
+                                        )
+                                        .unwrap_or_else(|_| "{}".to_string())
+                                    );
+                                } else {
+                                    eprintln!("Error: unsupported binary format for --search-file");
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("Error: cannot parse binary: {}", e);
+                            }
+                        }
+                    }
                 } else if xrefs_mode {
                     let target = args_clone
                         .iter()
@@ -691,19 +831,70 @@ pub fn entrypoint() {
                         .and_then(|i| args_clone.get(i + 1))
                         .cloned()
                         .unwrap_or_default();
-                    if let Some((arch, base)) = parse_raw_arch_base(&args_clone) {
-                        run_xrefs_raw(&data, arch, base, &target);
+                    let json = args_clone.iter().any(|a| a == "--json");
+                    if let Some((arch, segs)) = raw_mode.as_ref() {
+                        run_xrefs_raw(*arch, segs, &target, json);
                     } else {
                         run_xrefs(&bp, &data, &target);
                     }
                 } else if vulnscan_mode {
-                    run_vulnscan(&bp, &data, findings_ndjson);
+                    if let Some((arch, segs)) = raw_mode.as_ref() {
+                        let max_functions = args_clone
+                            .iter()
+                            .position(|a| a == "--max-functions")
+                            .and_then(|i| args_clone.get(i + 1))
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .filter(|n| *n > 0)
+                            .unwrap_or(raw_engine::DEFAULT_RAW_FUNCTION_LIMIT);
+                        let mut addresses: Vec<u64> = Vec::new();
+                        for (i, a) in args_clone.iter().enumerate() {
+                            if a == "--addresses" || a == "--address-file" {
+                                if let Some(value) = args_clone.get(i + 1) {
+                                    let content = if a == "--address-file" {
+                                        std::fs::read_to_string(value).unwrap_or_default()
+                                    } else {
+                                        value.clone()
+                                    };
+                                    for token in content.split(|c: char| {
+                                        c == ',' || c.is_whitespace() || c == ';'
+                                    }) {
+                                        let token = token.trim();
+                                        let token = token
+                                            .strip_prefix("0x")
+                                            .or_else(|| token.strip_prefix("0X"))
+                                            .unwrap_or(token);
+                                        if let Ok(addr) = u64::from_str_radix(token, 16) {
+                                            addresses.push(addr);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        raw_engine::run_vulnscan_raw(
+                            &bp,
+                            *arch,
+                            segs,
+                            findings_ndjson,
+                            max_functions,
+                            &addresses,
+                        );
+                    } else {
+                        run_vulnscan(&bp, &data, findings_ndjson);
+                    }
                 } else if ioc_mode {
                     let json = args_clone.iter().any(|a| a == "--json");
-                    run_ioc(&bp, &data, json, findings_ndjson);
+                    if let Some((arch, segs)) = raw_mode.as_ref() {
+                        raw_engine::run_ioc_raw(*arch, segs, json, findings_ndjson);
+                    } else {
+                        run_ioc(&bp, &data, json, findings_ndjson);
+                    }
                 } else if xor_strings_mode {
                     let json = args_clone.iter().any(|a| a == "--json");
-                    run_xor_strings(&bp, &data, json);
+                    if let Some((arch, segs)) = raw_mode.as_ref() {
+                        raw_engine::run_xor_strings_raw(*arch, segs, json);
+                    } else {
+                        run_xor_strings(&bp, &data, json);
+                    }
                 } else if sigcheck_mode {
                     let json = args_clone.iter().any(|a| a == "--json");
                     run_sigcheck(&bp, &data, json);
@@ -740,8 +931,8 @@ pub fn entrypoint() {
                         eprintln!("       rsleigh <binary> --search <query> --decompile");
                         return;
                     }
-                    if let Some((arch, base)) = parse_raw_arch_base(&args_clone) {
-                        run_search_raw(&data, arch, base, &query, const_mode, json_output);
+                    if let Some((arch, segs)) = raw_mode.as_ref() {
+                        run_search_raw(*arch, segs, &query, const_mode, json_output);
                     } else {
                         run_search(
                             &bp,
@@ -946,38 +1137,18 @@ fn run(binary_path: &str, args: &[String], json_mode: bool, all_mode: bool, disa
         return;
     }
 
-    // Raw binary mode: --raw <arch> [--base <addr>]
-    let raw_arch_idx = args.iter().position(|a| a == "--raw");
-    if let Some(idx) = raw_arch_idx {
-        let arch_str = args.get(idx + 1).map(|s| s.as_str()).unwrap_or("mips32");
-        let base_idx = args.iter().position(|a| a == "--base");
-        let base = base_idx
-            .and_then(|i| args.get(i + 1))
-            .and_then(|s| {
-                if let Some(hex) = s.strip_prefix("0x") {
-                    u64::from_str_radix(hex, 16).ok()
-                } else {
-                    s.parse::<u64>().ok()
-                }
-            })
-            .unwrap_or(0);
-        let arch = match arch_str {
-            "x86-64" | "x86_64" | "x64" => rsleigh_api::Architecture::X86_64,
-            "x86-32" | "x86" | "i386" => rsleigh_api::Architecture::X86_32,
-            "arm32" | "arm" | "ARM32" => rsleigh_api::Architecture::ARM32,
-            "aarch64" | "arm64" | "AArch64" => rsleigh_api::Architecture::AArch64,
-            "mips32" | "mips" | "MIPS32" => rsleigh_api::Architecture::MIPS32,
-            "riscv64" | "riscv" | "RISCV64" => rsleigh_api::Architecture::RiscV64,
-            _ => {
-                eprintln!(
-                    "Unknown arch: {}. Use: x86-64, x86-32, arm32, aarch64, mips32, riscv64",
-                    arch_str
-                );
-                std::process::exit(1);
-            }
-        };
-        run_raw(&data, arch, base, args, all_mode);
-        return;
+    // Raw binary mode: --raw <arch> [--base <addr>] [--layout <layout.json>]
+    // [--segment off:size:base[:name]]
+    match raw_layout::parse_raw_mode(args, &data) {
+        Ok(Some((arch, segments))) => {
+            raw_engine::run_raw_segments(arch, &segments, args, all_mode);
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
     }
 
     let path = Path::new(binary_path);
@@ -7861,6 +8032,7 @@ fn chrono_date() -> String {
 
 /// Detect `--raw <arch> [--base <addr>]` in argv. Returns the parsed
 /// arch + base, or `None` if not in raw mode.
+#[allow(dead_code)]
 fn parse_raw_arch_base(args: &[String]) -> Option<(rsleigh_api::Architecture, u64)> {
     let raw_idx = args.iter().position(|a| a == "--raw")?;
     let arch_str = args.get(raw_idx + 1).map(|s| s.as_str())?;
@@ -7893,7 +8065,12 @@ fn parse_raw_arch_base(args: &[String]) -> Option<(rsleigh_api::Architecture, u6
 /// MOVW/MOVT pair or PC-relative literal-pool LDR that loads the
 /// address as an immediate (data-flow xref). ARM32 only — silently
 /// returns for other archs because the value-load idioms differ.
-fn run_xrefs_raw(data: &[u8], arch: rsleigh_api::Architecture, base: u64, target_name: &str) {
+fn run_xrefs_raw(
+    arch: rsleigh_api::Architecture,
+    segments: &[RawSegment],
+    target_name: &str,
+    json_output: bool,
+) {
     if !matches!(arch, rsleigh_api::Architecture::ARM32) {
         eprintln!("--xrefs raw mode currently only supports --raw arm");
         return;
@@ -7902,31 +8079,77 @@ fn run_xrefs_raw(data: &[u8], arch: rsleigh_api::Architecture, base: u64, target
         eprintln!("--xrefs raw mode requires a hex address (e.g. 0x080143A3)");
         return;
     };
-    let code_end = base + data.len() as u64;
     let canon = target & !1;
-    if canon < base || canon >= code_end {
+    let in_range = |addr: u64| segments.iter().any(|s| s.contains(addr));
+    if !in_range(canon) {
+        let lo = segments.iter().map(|s| s.load_addr).min().unwrap_or(0);
+        let hi = segments.iter().map(|s| s.end_addr()).max().unwrap_or(0);
         eprintln!(
-            "Address {:#x} out of range [{:#x}, {:#x})",
-            target, base, code_end
+            "Address {:#x} out of range of loaded segments [{:#x}, {:#x})",
+            target, lo, hi
         );
         return;
     }
-    let call_sites = arm32_raw::find_call_sites(data, base, target);
-    let pairs = arm32_raw::find_movw_movt_pairs(data, base);
-    let pair_hits: Vec<_> = pairs
-        .iter()
-        .filter(|p| p.value as u64 == target || p.value as u64 == canon)
-        .collect();
-    let lits = arm32_raw::find_pc_literal_loads(data, base);
-    let lit_hits: Vec<_> = lits
-        .iter()
-        .filter(|l| l.value as u64 == target || l.value as u64 == canon)
-        .collect();
-    let adrs = arm32_raw::find_adr_sites(data, base);
-    let adr_hits: Vec<_> = adrs
-        .iter()
-        .filter(|a| a.target == target || a.target == canon)
-        .collect();
+    let mut call_sites: Vec<u64> = Vec::new();
+    let mut pair_hits = Vec::new();
+    let mut lit_hits = Vec::new();
+    let mut adr_hits = Vec::new();
+    for seg in segments {
+        let data = &seg.data;
+        let base = seg.load_addr;
+        call_sites.extend(arm32_raw::find_call_sites_within(data, base, target, &in_range));
+        pair_hits.extend(
+            arm32_raw::find_movw_movt_pairs(data, base)
+                .into_iter()
+                .filter(|p| p.value as u64 == target || p.value as u64 == canon),
+        );
+        lit_hits.extend(
+            arm32_raw::find_pc_literal_loads(data, base)
+                .into_iter()
+                .filter(|l| l.value as u64 == target || l.value as u64 == canon),
+        );
+        adr_hits.extend(
+            arm32_raw::find_adr_sites(data, base)
+                .into_iter()
+                .filter(|a| a.target == target || a.target == canon),
+        );
+    }
+    call_sites.sort();
+    call_sites.dedup();
+
+    if json_output {
+        let pairs: Vec<serde_json::Value> = pair_hits
+            .iter()
+            .map(|p| serde_json::json!({"addr": format!("{:#x}", p.addr), "rd": p.rd}))
+            .collect();
+        let lits: Vec<serde_json::Value> = lit_hits
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "addr": format!("{:#x}", l.addr),
+                    "rt": l.rt,
+                    "literal_at": format!("{:#x}", l.literal_addr),
+                })
+            })
+            .collect();
+        let adrs: Vec<serde_json::Value> = adr_hits
+            .iter()
+            .map(|a| serde_json::json!({"addr": format!("{:#x}", a.addr), "rd": a.rd, "target": format!("{:#x}", a.target)}))
+            .collect();
+        let payload = serde_json::json!({
+            "schema": "rsleigh.raw-xrefs/v1",
+            "target": format!("{:#x}", target),
+            "call_sites": call_sites.iter().map(|a| format!("{:#x}", a)).collect::<Vec<_>>(),
+            "movw_movt": pairs,
+            "literal_loads": lits,
+            "adr": adrs,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+        );
+        return;
+    }
 
     let any_data_ref = !pair_hits.is_empty() || !lit_hits.is_empty() || !adr_hits.is_empty();
 
@@ -7978,21 +8201,20 @@ fn run_xrefs_raw(data: &[u8], arch: rsleigh_api::Architecture, base: u64, target
 ///      constant.
 /// Falls back to a u32 byte-stream scan only on non-ARM raw modes.
 fn run_search_raw(
-    data: &[u8],
     arch: rsleigh_api::Architecture,
-    base: u64,
+    segments: &[RawSegment],
     query: &str,
     const_mode: bool,
     json_output: bool,
 ) {
     if !const_mode {
         // Treat as a string search: find every occurrence of the
-        // query bytes in `data`, then xref each hit through ADR /
+        // query bytes in the loaded segments, then xref each hit through ADR /
         // MOVW-MOVT / literal-pool LDR / raw u32 sites. This is the
         // common firmware-RE workflow ("which function references
         // string X?") and avoids forcing the user to look up the
         // string offset by hand.
-        run_string_search_raw(data, arch, base, query, json_output);
+        run_string_search_raw(segments, arch, query, json_output);
         return;
     }
     let Some(value) = parse_hex_addr(query) else {
@@ -8002,31 +8224,41 @@ fn run_search_raw(
     let v32 = value as u32;
     let mut data_hits: Vec<u64> = Vec::new();
     let bytes_le = v32.to_le_bytes();
-    for i in 0..data.len().saturating_sub(3) {
-        if data[i..i + 4] == bytes_le {
-            data_hits.push(base + i as u64);
-        }
-    }
     let mut pair_hits: Vec<(u64, u8)> = Vec::new();
     let mut lit_hits: Vec<(u64, u8, u64)> = Vec::new();
     let mut adr_hits: Vec<(u64, u8)> = Vec::new();
-    if matches!(arch, rsleigh_api::Architecture::ARM32) {
-        for p in arm32_raw::find_movw_movt_pairs(data, base) {
-            if p.value == v32 {
-                pair_hits.push((p.addr, p.rd));
+    let total_size: usize = segments.iter().map(|s| s.data.len()).sum();
+    for seg in segments {
+        let data = &seg.data;
+        let base = seg.load_addr;
+        for i in 0..data.len().saturating_sub(3) {
+            if data[i..i + 4] == bytes_le {
+                data_hits.push(base + i as u64);
             }
         }
-        for l in arm32_raw::find_pc_literal_loads(data, base) {
-            if l.value == v32 {
-                lit_hits.push((l.addr, l.rt, l.literal_addr));
+        if matches!(arch, rsleigh_api::Architecture::ARM32) {
+            for p in arm32_raw::find_movw_movt_pairs(data, base) {
+                if p.value == v32 {
+                    pair_hits.push((p.addr, p.rd));
+                }
             }
-        }
-        for a in arm32_raw::find_adr_sites(data, base) {
-            if a.target == value {
-                adr_hits.push((a.addr, a.rd));
+            for l in arm32_raw::find_pc_literal_loads(data, base) {
+                if l.value == v32 {
+                    lit_hits.push((l.addr, l.rt, l.literal_addr));
+                }
+            }
+            for a in arm32_raw::find_adr_sites(data, base) {
+                if a.target == value {
+                    adr_hits.push((a.addr, a.rd));
+                }
             }
         }
     }
+    data_hits.sort();
+    data_hits.dedup();
+    pair_hits.sort();
+    lit_hits.sort();
+    adr_hits.sort();
     if json_output {
         let mut out = String::from("{\n");
         out.push_str(&format!("  \"query\": \"{:#x}\",\n", value));
@@ -8058,7 +8290,7 @@ fn run_search_raw(
         println!("{}", out);
         return;
     }
-    println!("// Constant search for {:#x} ({} bytes)", value, data.len());
+    println!("// Constant search for {:#x} ({} bytes)", value, total_size);
     println!(
         "// raw u32 LE matches: {} ({} shown)",
         data_hits.len(),
@@ -8098,13 +8330,12 @@ fn run_search_raw(
     }
 }
 
-/// Find every ASCII occurrence of `query` inside `data`, then for each
-/// hit run the same xref scan as `--xrefs <addr>` (BL/BLX, MOVW/MOVT,
+/// Find every ASCII occurrence of `query` inside the loaded segments, then for
+/// each hit run the same xref scan as `--xrefs <addr>` (BL/BLX, MOVW/MOVT,
 /// literal pool, ADR). Caps output to keep terminal sane.
 fn run_string_search_raw(
-    data: &[u8],
+    segments: &[RawSegment],
     arch: rsleigh_api::Architecture,
-    base: u64,
     query: &str,
     json_output: bool,
 ) {
@@ -8114,15 +8345,21 @@ fn run_string_search_raw(
         return;
     }
     let mut hits: Vec<u64> = Vec::new();
-    let mut i = 0;
-    while i + needle.len() <= data.len() {
-        if &data[i..i + needle.len()] == needle {
-            hits.push(base + i as u64);
-            i += needle.len();
-        } else {
-            i += 1;
+    for seg in segments {
+        let data = &seg.data;
+        let base = seg.load_addr;
+        let mut i = 0;
+        while i + needle.len() <= data.len() {
+            if &data[i..i + needle.len()] == needle {
+                hits.push(base + i as u64);
+                i += needle.len();
+            } else {
+                i += 1;
+            }
         }
     }
+    hits.sort();
+    hits.dedup();
     if hits.is_empty() {
         if json_output {
             println!("{{\"query\": {:?}, \"hits\": []}}", query);
@@ -8132,17 +8369,24 @@ fn run_string_search_raw(
         return;
     }
 
-    // For ARM32 raw mode, precompute the data-ref tables once and
-    // intersect each hit address against them.
-    let (pairs, lits, adrs) = if matches!(arch, rsleigh_api::Architecture::ARM32) {
-        (
-            arm32_raw::find_movw_movt_pairs(data, base),
-            arm32_raw::find_pc_literal_loads(data, base),
-            arm32_raw::find_adr_sites(data, base),
-        )
+    // For ARM32 raw mode, precompute the data-ref tables across all segments
+    // and intersect each hit address against them.
+    let (mut pairs, mut lits, mut adrs) = if matches!(arch, rsleigh_api::Architecture::ARM32) {
+        let mut pairs = Vec::new();
+        let mut lits = Vec::new();
+        let mut adrs = Vec::new();
+        for seg in segments {
+            pairs.extend(arm32_raw::find_movw_movt_pairs(&seg.data, seg.load_addr));
+            lits.extend(arm32_raw::find_pc_literal_loads(&seg.data, seg.load_addr));
+            adrs.extend(arm32_raw::find_adr_sites(&seg.data, seg.load_addr));
+        }
+        (pairs, lits, adrs)
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
+    pairs.sort_by_key(|p| p.addr);
+    lits.sort_by_key(|l| l.addr);
+    adrs.sort_by_key(|a| a.addr);
 
     if json_output {
         let mut out = String::from("{\n");
@@ -8244,6 +8488,7 @@ fn parse_hex_addr(s: &str) -> Option<u64> {
     }
 }
 
+#[allow(dead_code)]
 fn run_raw(
     data: &[u8],
     arch: rsleigh_api::Architecture,

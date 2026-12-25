@@ -48,6 +48,8 @@ Current emitters:
 ```bash
 rsleigh sample --ioc --findings-ndjson
 rsleigh sample --vulnscan --findings-ndjson
+rsleigh ./modem.bin --raw arm32 --layout layout.json --ioc --findings-ndjson
+rsleigh ./modem.bin --raw arm32 --layout layout.json --vulnscan --findings-ndjson
 rsleigh sample --smt-candidates
 rsleigh packed.exe --vm-classify-handlers 0x401000 --findings-ndjson
 rsleigh packed.exe --tag-dispatch 0x402000 --findings-ndjson

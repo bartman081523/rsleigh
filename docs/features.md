@@ -63,8 +63,20 @@ for internals. Capabilities remain subject to the [architecture matrix](architec
   displayed pseudocode in supported paths. Savings depend on the binary and
   tokenizer; use cards when an explicit evidence-section cap matters.
 - `--summary` (one-line per func), `--xrefs`, `--search` by string/API/const
-- Raw firmware (`--raw <arch> --base <addr>`) uses a separate text frontend;
-  native cards/indexes/JSON dumps do not apply. See [raw limits](cli-reference.md#raw-firmware-and-webassembly).
+- Raw firmware (`--raw <arch> --base <addr>`) uses a separate text/JSON
+  frontend; native cards/indexes/JSON dumps do not apply. Segmented raw firmware
+  (`--raw <arch> --layout LAYOUT.json`, `--segments-file LAYOUT.json`, or
+  `--segment OFFSET:SIZE:BASE[:NAME]`) handles multiple load addresses.
+  Structured raw JSON schemas cover function listing (`rsleigh.raw-functions/v1`),
+  decompilation (`rsleigh.raw-decompile/v1`), disassembly
+  (`rsleigh.raw-disasm/v1`), and ARM32 xrefs (`rsleigh.raw-xrefs/v1`). Batch
+  search (`--search-file`) scans all scannable segments in one pass for
+  indicator strings, exact hash/certificate bytes, and little-endian constants
+  and resolves ARM32 data references. Raw `--ioc`, `--xor-strings`, and
+  `--vulnscan` (with `--findings-ndjson` and `--addresses`/`--address-file`)
+  feed the shared finding schema; `--container-inspect [--json]` detects
+  generic TOC, ELF, LZ4, ZIP, tar, and raw firmware containers. See
+  [raw limits](cli-reference.md#raw-firmware-and-webassembly).
 
 See the [coding-agent workflow](agent-workflow.md) for schemas, ranking, caps,
 trust semantics, and limitations.

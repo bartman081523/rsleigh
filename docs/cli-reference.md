@@ -329,24 +329,101 @@ into them.
 | Input | Supported starting workflow | Important difference |
 |---|---|---|
 | Raw firmware | `--raw ARCH --base ADDR`, then add a function address | Text discovery / pseudocode; the native brief, index, card, P-code JSON, and SSA JSON paths do not apply |
+| Segmented raw firmware | `--raw ARCH --layout LAYOUT.json` or `--segment OFFSET:SIZE:BASE[:NAME]` | Multiple load addresses in one command; discovery, search, xrefs, summary, vulnscan, and pseudocode operate per segment |
+| Raw firmware container | `--container-inspect [--json]` | Detects generic TOC, ELF, LZ4, ZIP, tar, or raw layout without decompiling; schema `rsleigh.container-inspect/v1` |
 | WebAssembly | List with `rsleigh FILE`, then select a listed name or `func_N` | Text reconstruction; no SLEIGH/P-code/SSA or native cards |
 
 ```bash
 rsleigh ./firmware.bin --raw arm32 --base 0x08000000
 rsleigh ./firmware.bin --raw arm32 --base 0x08000000 0x08001235
+rsleigh ./firmware.bin --raw arm32 --base 0x08000000 --disasm 0x08000000 --json
+rsleigh ./firmware.bin --raw arm32 --base 0x08000000 --json
+rsleigh ./modem.bin --container-inspect --json
+rsleigh ./modem.bin --raw arm32 --layout layout.json --summary
+rsleigh ./modem.bin --raw arm32 --segment 0x200:0x170c:0x40000000:BOOT
+rsleigh ./modem.bin --raw arm32 --segments-file layout.json --search gsm --xrefs main
+rsleigh ./modem.bin --raw arm32 --layout layout.json --summary --max-functions 256
+rsleigh ./modem.bin --raw arm32 --layout layout.json --vulnscan --max-functions 256 --findings-ndjson
+rsleigh ./modem.bin --layout layout.json --search-file queries.tsv --max-hits 8
+rsleigh ./modem.bin --raw arm32 --layout layout.json --xrefs 0x40000040 --json
+rsleigh ./modem.bin --raw arm32 --layout layout.json --ioc --findings-ndjson
+rsleigh ./modem.bin --raw arm32 --layout layout.json --xor-strings --json
 rsleigh ./module.wasm
 rsleigh ./module.wasm func_0
 ```
+
+Raw `--json` schemas:
+
+| Invocation | Schema | Contents |
+|---|---|---|
+| `--raw ARCH --base ADDR --json` (no function args) | `rsleigh.raw-functions/v1` | `arch`, `function_count`, `segments` (`name`, `kind`, `load_addr`, `size`), `functions` (`address`, `name`) |
+| `--raw ARCH --base ADDR ADDR --json` | `rsleigh.raw-decompile/v1` | per function `address`, `name`, `size`, `params`, `return_type`, `calls`, `strings`, `complexity`, `pseudocode`, `status`, `diagnostics` |
+| `--raw ARCH --base ADDR --disasm ADDR --json [--max-instructions N]` | `rsleigh.raw-disasm/v1` | per function `function`, `address`, `instructions` (`address`, `disassembly`, `length`, `pcode_ops`); default cap `2048` instructions |
+| `--raw ARCH ... --xrefs ADDR --json` | `rsleigh.raw-xrefs/v1` | `target`, `call_sites`, `movw_movt`, `literal_loads`, `adr` (ARM32 only) |
+| `--search-file queries.tsv [--max-hits N]` | `rsleigh.raw-search/v1` | `queries`, `matched_queries`, `total_bytes`, `hits_total`, `max_hits_per_query`, `results` (`id`, `kind`, `pattern`, `match_count`, `matches` with `match_at`, `length`, `segment`, ARM32 `refs`) |
+| `--ioc --json` | native IOC JSON shape | `arch`, `binary`, `urls`, `domains`, `ips`, `emails`, `paths` |
+| `--xor-strings --json` | native XOR JSON shape | `arch`, `binary`, `decoded` (`segment`, `key`, `offset`, `text`) |
+
+An odd ARM32 address (for example `0x40000041`) selects Thumb mode; an even
+address selects ARM mode. Function discovery in raw ARM32 scans prologues and
+BL/BLX targets and normalizes the parity bit accordingly.
 
 Raw architecture names: `x86-64`, `x86-32`, `aarch64`, `arm32`, `mips32`,
 `riscv64`. The example odd ARM32 address carries the Thumb mode bit; use the
 mode established for your target. The base and ISA are caller-supplied facts,
 not autodetected guarantees.
 
-The raw path currently ignores `--disasm` as a rendering request and emits
-pseudocode for a selected function. Likewise, adding `--json` or `--card` does
-not provide their native-container contracts. For instruction-level raw
-analysis, use the [Rust decoder API](../README.md#embed-in-rust) with explicit
+A layout file uses schema `raw-segments/v1` and lists `segments` with `name`,
+optionally `file` (relative to the layout file), `file_offset`/`source_offset`,
+`load_addr`, `size`, and `kind` (`code`, `data`, `nv`, `metadata`, `toc`).
+Metadata, TOC, and NV segments are skipped by code discovery and analysis.
+Segment specs with four colon-separated fields add a segment name. Invalid
+layout files, escaping paths, out-of-range segments, and unknown architectures
+exit non-zero.
+
+`--container-inspect` reports container `format` (`generic_toc`, `elf`, `lz4`,
+`zip`, `tar`, or `raw`), optional `vendor`, file `size` and `sha256`, header
+size, parsed entries, usable file-backed segments, entry points, and warnings.
+For generic TOC containers, entries are 32-byte records (12-byte ASCII tag plus
+five little-endian `u32` offset/load/size/checksum/flags values) terminated by
+an all-zero entry. The output schema is `rsleigh.container-inspect/v1`.
+
+Batch search (`--search-file`) compiles all queries into Aho-Corasick
+automata and scans each scannable segment once. Query lines are either
+`kind<TAB>id<TAB>query` or a bare string (kind `string`, generated id). Blank
+lines and lines starting with `#` are skipped. Binary query kinds
+(`sha256`, `sha1`, `md5`, `cert_sha256`, `cert_sha1`, `cert_md5`, `binary`)
+take an even-length hex string (at least 8 hex digits, optional `0x` prefix)
+and match exact bytes. `const` takes a hex integer and matches its
+little-endian 32-bit or 64-bit representation. Every other kind is matched as
+ASCII case-insensitive text (minimum length 2). Identical patterns are
+deduplicated per `(binary, kind, normalized)`; distinct kinds and binary vs
+text queries with the same spelling are kept separate. `toc`, `metadata`, and
+`nv` segments are skipped. Each query keeps only a bounded deterministic
+sample of up to `--max-hits N` (default `8`) match sites while still reporting
+the full `match_count`; on ARM32 the sampled matches include resolved static
+data-reference sites (`movw_movt`, `ldr_lit`, `adr`) within a 64-byte window.
+`--search-file` works with `--layout` alone (architecture taken from the
+layout file) as well as with `--raw ARCH --base ADDR` or a native binary.
+
+Raw `--summary` and `--vulnscan` process at most `--max-functions N` discovered
+functions (default `512`) per invocation and print a note to stderr when the
+discovered function list exceeds the limit, so very large firmware images
+produce deterministic bounded work. Omit the option (or pass `0`) to use the
+default; pass a larger value explicitly to scan more candidates. Raw
+`--vulnscan` accepts `--addresses A,B,...` or `--address-file FILE` to resolve
+requested addresses to enclosing discovered functions and bound the scan to
+them. Raw `--vulnscan` also reports high-entropy section anomalies (segments
+larger than 256 bytes with Shannon entropy above 7.5 bits/byte; `MED` above
+7.9 bits/byte, otherwise `LOW`). Raw `--ioc --findings-ndjson` emits
+`rsleigh.finding/v1` records with kinds `ioc.url`, `ioc.ipv4`, `ioc.domain`,
+`ioc.path`, and `ioc.email`.
+
+The raw path is a separate text/JSON analysis frontend; native-container
+contracts (`--card`, `--pcode-json`, `--ssa-slice`, index/cache options) do
+not apply. Use the native-container options only on PE/ELF/Mach-O inputs. For
+other raw questions without a dedicated raw mode, use the
+[Rust decoder API](../README.md#embed-in-rust) with explicit
 architecture/context, or another verified decoder. Raw `--xrefs` is ARM32-only;
 consult the [architecture matrix](architectures.md) before interpreting it.
 
@@ -364,9 +441,73 @@ rsleigh ./firmware.rom --uefi-nvram --diff-with ./newer.rom --json
 rsleigh ./firmware.rom --uefi-hii --match XHCI --json
 rsleigh ./firmware.rom --uefi-extract ./extracted --phase PEI --match Fch --json
 rsleigh ./firmware.rom --uefi-decompile ./decompiled --phase DXE --limit 50 --no-decompile --json
+rsleigh ./firmware.rom --uefi-gpio --json
+rsleigh ./firmware.rom --uefi-gpio --platform alderlake-fsp --json
+rsleigh ./firmware.rom --uefi-gpio --platform skylake-fsp --json
+rsleigh ./firmware.rom --uefi-gpio --platform coffeelake-fsp --json
+rsleigh ./firmware.rom --uefi-gpio --platform amd-sb800 --json
+rsleigh ./firmware.rom --firmware-params --json
 ```
 
 Schemas emitted: `rsleigh.uefi-inspect/v1`, `rsleigh.uefi-nvram/v1`,
-`rsleigh.uefi-hii/v1`, `rsleigh.uefi-extract/v1`, and
-`rsleigh.uefi-decompile/v1`. Supported flags across UEFI modes include `--json`,
-`--diff-with`, `--match`, `--phase`, `--limit`, and `--no-decompile`.
+`rsleigh.uefi-hii/v1`, `rsleigh.uefi-extract/v1`,
+`rsleigh.uefi-decompile/v1`, `rsleigh.uefi-gpio/v1`, and `rsleigh.firmware-params/v1`. Supported flags across UEFI modes include `--json`,
+`--diff-with`, `--match`, `--phase`, `--limit`, `--no-decompile`, `--uefi-gpio`, `--platform`, and `--firmware-params`.
+
+`--uefi-gpio` (`--platform auto|alderlake|amd-sb800|intel-pch|<gen>-fsp`) reports either
+Alder Lake DW0 tables (`alderlake`), Intel FSP 12-byte `GPIO_INIT_CONFIG`
+chains (`<gen>-fsp`), AMD ACPI MMIO/APCB evidence (`amd-sb800`), or legacy Intel PCH vendor stock pin tables (`gpio_tables`, SBPEI-style `sparse_override`/`full_96`) plus literal/module evidence (`intel-pch`). For
+`amd-sb800`, the output includes `modules_scanned`, `decoded_instructions`,
+`mmio_accesses`, `helper_calls`, `gpio_pins`, `iomux_pins`,
+`banked_gpio_pins`, `remote_gpio_pins`, `smi_registers`, `agesa_tables`, and
+`apcb_blocks`: AMD APCB v2 (`0x20`/header `0x20`) and v3 (`0x80`/header `0x30`)
+containers with their sub-blocks (including the real-world `DFG ` tag and
+4-byte `BCBA` markers) and parsed `TOKN` token entries (`group_id`,
+`token_type`, `size`, `flags`, hex `payload_preview`). In `auto` mode, images
+carrying APCB blocks or `Amd`/`Fch`/`Apcb`/`Cpm` module names are routed
+directly to `amd-sb800`, skipping the Intel Alder Lake and FSP scanners; scans
+prefilter executable sections for `0xFED8xx` immediates so unrelated modules
+are skipped (reported as a limitation count).
+
+`--uefi-autoport [--platform auto|intel-pch|intel-fsp|alderlake|amd-sb800|<gen>-fsp] [--coreboot-gpio FILE] [--coreboot-board FILE|DIR] --json` emits `rsleigh.uefi-autoport/v1`, reconstructing generic vendor stock state into normalized per-pin records (`FieldState` tri-state with `mode`/`direction`/`level`/`invert`/`blink`/`reset`/`interrupt`/`trigger`/`pull`/`sense`), replaying deterministic register writes (legacy PCH `setup_pch_gpios()` order, Lynx Point LP `setup_pch_lp_gpios()` conf0/conf1 offsets with aggregated unmapped-bit and vendor-offset warnings, or AMD MMIO helper/access replay) as `register_trace`, extracting `firmware_params` (VBT/HDA/SMBIOS/FSP summary), and optionally parsing any coreboot `gpio.c` (`--coreboot-gpio FILE`: legacy `pch_gpio_map` bitfields, `mainboard_lp_gpio_map`/`LP_GPIO_*`, Intel `PAD_CFG_*`/raw `_PAD_CFG_STRUCT*`, AMD `soc_amd_gpio` `PAD_*`/`PAD_CFG_STRUCT`) plus coreboot board metadata (`--coreboot-board FILE|DIR`: `Kconfig`, `Kconfig.name`, `board_info.txt`, `devicetree.cb`, `hda_verb.c`, `data.vbt`) to produce `coreboot_audit` with proved vendor-vs-coreboot mismatch findings (`confidence: proved`, pin/pad/field/vendor/coreboot values, related report links). Sparse override tables are RMW deltas over unlisted/prior state; unlisted pins stay `Unknown` and are counted as `unresolved_pins` rather than false mismatches. When multiple PCH tables exist, `id` is qualified as `GPIO_<n>@<table_kind>` to keep IDs unique; legacy audit field applicability follows coreboot autoport semantics (direction only when both sides are GPIO, level/blink only for GPIO outputs, invert only for GPIO inputs), and a vendor `full_96` table alongside `sparse_override` stays unresolved against an LP coreboot map because the vendor selects it only for LP mobile LPC IDs. Exit 0 when pins or firmware structures were reconstructed, 2 for partial.
+
+`--firmware-params --json` emits `rsleigh.firmware-params/v1` with literal
+observations of VBT (`$VBT ...` + `BIOS_DATA_BLOCK`), HDA 4-word verb tables
+(pin config `0x71c..0x71f`, subsystem `0x720..0x723`, reset `0x7ff`), HDA codec
+IDs near kept tables (candidate words directly adjacent to a `0xffffffff`
+sentinel are rejected), SMBIOS/DMI entry points and board/model strings, and
+Intel FSP `FSPH` INFO_HEADER records (`component_type` FSPT/FSPM/FSPS decoded
+from `component_attribute >> 12`, release/official flags from bits 0/1).
+Only contiguous HDA verb tables with at least 3 pin groups and a subsystem or
+reset group are kept; isolated constants and random 32-bit patterns are
+discarded. Exits 0 when any structure is found, 2 (`status: partial`) when no
+valid structure is detected; `limitations` lists empty categories.
+
+## Coreboot firmware analysis
+
+`rsleigh` parses coreboot flash images containing an FMAP (`__FMAP__`) and/or
+CBFS (`CBRO` master header, `LARCHIVE` entries):
+
+```bash
+rsleigh ./coreboot.rom --coreboot-inspect --json
+```
+
+Schema emitted: `rsleigh.coreboot-inspect/v1`. It reports FMAP version, base,
+size, and named areas (`offset`, `size`, flags); the CBFS master header and
+file entries with type names, data offsets, lengths, attributes (compression,
+hash, alignment, position), and decoded metadata. `--json` selects JSON output.
+Agent-driven `--coreboot-inspect --json` runs through the same versioned schema
+and exits 0 when the requested structures are present, or 2 when the image is
+not a recognized coreboot container.
+
+Implementation notes (CBFS v2, as written by `cbfstool`):
+
+- The CBFS master header (`CBRO`, magic `0x4F524243`) and the `cbfs_file`
+  entries (`LARCHIVE`) store `len`, `type`, `attributes_offset`, `offset`
+  (and attribute `tag`/`len`/values) big-endian. The master header is located
+  via the signed 32-bit end-relative pointer in the final 4 bytes of the image.
+- The master header's `offset` field points at the first entry (the
+  `cbfs master header` file itself on modern images); entries are walked by
+  `align_up(entry + file.offset + file.len, header.align)`.
+- Type names follow `cbfstool`: `bootblock`, `cbfs header`, `stage`,
+  `simple elf`, `raw`, `cmos_layout`, `null` (`0xffffffff`), `deleted` (`0`).

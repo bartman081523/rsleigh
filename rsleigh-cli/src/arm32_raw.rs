@@ -146,8 +146,22 @@ fn decode_thumb2_bl_target(pc: u64, hw1: u32, hw2: u32, is_blx: bool) -> Option<
 /// Find all BL/BLX call sites whose target equals `query` (with Thumb
 /// LSB ignored on the comparison).
 pub fn find_call_sites(data: &[u8], base: u64, query: u64) -> Vec<u64> {
-    let mut sites = Vec::new();
     let code_end = base + data.len() as u64;
+    find_call_sites_within(data, base, query, &|addr| {
+        addr >= base && addr < code_end
+    })
+}
+
+/// Find BL/BLX call sites whose target matches `query` and satisfies
+/// `in_range` in virtual-address space. Used by segmented raw mode where
+/// branch targets may land in a different segment than the caller.
+pub fn find_call_sites_within(
+    data: &[u8],
+    base: u64,
+    query: u64,
+    in_range: &dyn Fn(u64) -> bool,
+) -> Vec<u64> {
+    let mut sites = Vec::new();
     let want = query & !1;
 
     // Thumb-2 BL/BLX.
@@ -160,7 +174,7 @@ pub fn find_call_sites(data: &[u8], base: u64, query: u64) -> Vec<u64> {
             let is_blx = (hw2 & 0xD000) == 0xC000;
             if is_bl || is_blx {
                 if let Some(t) = decode_thumb2_bl_target(base + i as u64, hw1, hw2, is_blx) {
-                    if (t & !1) == want && (t & !1) >= base && (t & !1) < code_end {
+                    if (t & !1) == want && in_range(t & !1) {
                         sites.push(base + i as u64);
                     }
                 }
@@ -181,7 +195,7 @@ pub fn find_call_sites(data: &[u8], base: u64, query: u64) -> Vec<u64> {
                 (imm24 as i32) << 2
             };
             let target = (base as i64 + j as i64 + 8 + offset as i64) as u64;
-            if (target & !1) == want && (target & !1) >= base && (target & !1) < code_end {
+            if (target & !1) == want && in_range(target & !1) {
                 sites.push(base + j as u64);
             }
         }

@@ -670,6 +670,7 @@ dependencies = [
  "cpp_demangle 0.4.5",
  "flate2",
  "goblin",
+ "iced-x86",
  "lzma-rs",
  "md-5",
  "pcode-ir",

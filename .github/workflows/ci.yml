@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, uefi-and-container-detection]
   pull_request:
     branches: [master]
 
@@ -60,6 +60,13 @@ jobs:
       # Build and execute agent workflow and publication/error-path regressions.
       - name: Test — CLI and agent contracts (release)
         run: cargo test --release -p rsleigh-cli --lib --tests
+
+      # Explicit regression gate for the UEFI autoport / GPIO / firmware
+      # parameters / coreboot / raw-analysis modules. Kept as a separate
+      # step so a failure is immediately attributable and matches the
+      # local pre-commit hook (scripts/hooks/pre-commit).
+      - name: Test — UEFI autoport, GPIO, coreboot and raw regression suite
+        run: cargo test --release -p rsleigh-cli --lib --test agent_uefi --test raw_analysis --test baseband_container --test agent_contracts
 
       - name: Test — deterministic agent RE tasks
         run: cargo run --release -p rsleigh-cli --example agent_re_eval -- target/release/rsleigh agent-re-results.json
